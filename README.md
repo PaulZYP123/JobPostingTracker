@@ -2,7 +2,7 @@
 
 JobPostingTracker is a project for tracking new job postings on company career websites and notifying users by email. Users will be able to subscribe to companies they are interested in and receive updates with job titles and links, reducing the need to check each website manually.
 
-The planned workflow crawls subscribed company websites, stores and updates job listings, matches new jobs to user subscriptions, and sends email notifications. The project is in its initial development stage; see the [roadmap](roadmap.md) for the implementation order.
+The planned workflow crawls subscribed company websites, stores and updates job listings, matches new jobs to user subscriptions, and sends email notifications. The project is in its initial development stage; see the [roadmap](docs/roadmap.md) for the implementation order.
 
 ## Architecture
 
