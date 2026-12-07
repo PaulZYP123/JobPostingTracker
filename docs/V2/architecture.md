@@ -2,7 +2,7 @@
 
 V2 separates crawling and email delivery into independent queued workflows and adds an LLM-assisted extraction step for job pages. The diagram shows the proposed workflow; the implementation considerations below refine its handling of updates, subscriptions, and retries.
 
-![Original V2 architecture diagram showing separate crawl and email queues, LLM-assisted job extraction, and user, subscription, and job databases](architecture.png)
+![Original V2 architecture diagram showing separate crawl and email queues, LLM-assisted job extraction, and user, subscription, and job databases](images/architecture.png)
 
 ## Services
 

@@ -1,6 +1,6 @@
 # V1 Architecture
 
-![Original JobPostingTracker architecture diagram showing subscription management, scheduled crawling, job storage, and email notifications](architecture.png)
+![Original JobPostingTracker architecture diagram showing subscription management, scheduled crawling, job storage, and email notifications](images/architecture.png)
 
 ## Services
 
