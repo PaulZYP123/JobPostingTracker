@@ -45,3 +45,20 @@ The scheduled workflows use message queues for discovery, crawling, and digests.
 | User | User IDs, email addresses, followed companies, target jobs, and last notification times. |
 | Subscription | Company names and career-site URLs. |
 | Job | Company names, job titles, posting URLs, timestamps, and active status. |
+
+## Tech Stack
+
+| Prototype | Production Level (Planned) | What it does |
+| --- | --- | --- |
+| Python, FastAPI, Uvicorn, and Pydantic | Python, Django, and Django REST Framework (DRF) | **Backend.** Serves APIs and task endpoints and validates requests. |
+| curl and FastAPI's interactive docs | React, TypeScript, Vite, and Django Admin for staff | **Frontend.** Lets users find and follow companies and set job and email preferences. Staff can manage company records and review discovery results in Django Admin. |
+| Cloud Tasks shared token for worker endpoints | Google sign-in via django-allauth, Django sessions, and DRF session authentication | **Authentication.** Signs users in on the same HTTPS origin as the API and uses CSRF protection for requests that change data. Worker endpoints use separate service credentials. |
+| — | DRF permissions and ownership checks, plus Django staff permissions | **Authorization.** Limits subscribers to their own records and restricts company management to staff. The API filters subscription lists by the signed-in user and assigns ownership on the server. |
+| MySQL via PyMySQL | Google Cloud SQL | **Database.** Stores users, subscriptions, job listings, and delivery history. |
+| Python scheduler and Google Cloud Tasks, with an in-memory dispatcher for tests | Python scheduler and Google Cloud Tasks with separate schedules | **Scheduling and queues.** Queues company discovery and crawls hourly and sends digests daily at 9 a.m. in V3. |
+| HTTPX, Beautiful Soup, ATS data, and JSON-LD | Same tools, using verified career sites | **Crawler.** Fetches career pages and extracts structured job listings. |
+| Optional fallback extraction via OpenAI or Google Gemini | OpenAI or Google Gemini with direct tool calling and Pydantic validation | **LLM.** Extracts job details when parsers fall short and helps find career URLs when initial checks cannot verify a match. |
+| Gmail SMTP, with a local file outbox fallback | Resend API with a verified business domain | **Email.** Sends job digests. The local outbox supports development. |
+| pytest with database-backed tests | pytest and end-to-end email delivery checks | **Testing.** Tests the API, background workflows, and delivery through the production email provider. |
+
+See [Budget](Budget.md) for prototype and production cost estimates.
