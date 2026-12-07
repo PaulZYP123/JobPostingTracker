@@ -1,0 +1,399 @@
+"""Verification tests for V2 Roadmap Step 3: Notifications & Digest Delivery against MySQL."""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+from dotenv import load_dotenv
+from fastapi.testclient import TestClient
+
+from databases.jobs.repository import JobRepository, MySQLConfig
+from databases.subscriptions.repository import SubscriptionRepository
+from databases.users.repository import UserRepository
+from services.crawler.extractors import DiscoveryResult, RawJobCandidate
+from services.crawler.service import CrawlerService
+from services.crawler.utils import compute_content_hash
+from services.notification.app import create_app
+from services.notification.models import ManualPipelineRequest
+from services.notification.providers import (
+    ConsoleFileEmailProvider,
+    EmailDeliveryError,
+    OutboundEmail,
+    SendResult,
+    UncertainDeliveryError,
+)
+from services.notification.service import NotificationService
+
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+load_dotenv(REPO_ROOT / ".env")
+
+
+@pytest.fixture()
+def repos():
+    job_cfg = MySQLConfig.from_env(
+        database_override=os.getenv("MYSQL_TEST_DATABASE", "jobalerts_jobs_test")
+    )
+    user_cfg = MySQLConfig.from_env(
+        database_override=os.getenv("MYSQL_USERS_TEST_DATABASE", "jobalerts_users_test")
+    )
+    sub_cfg = MySQLConfig.from_env(
+        database_override=os.getenv(
+            "MYSQL_SUBSCRIPTIONS_TEST_DATABASE", "jobalerts_subscriptions_test"
+        )
+    )
+    job_repo = JobRepository(config=job_cfg)
+    user_repo = UserRepository(config=user_cfg)
+    sub_repo = SubscriptionRepository(config=sub_cfg)
+    job_repo.reset_tables()
+    user_repo.reset_tables()
+    sub_repo.reset_tables()
+    yield job_repo, user_repo, sub_repo
+    job_repo.reset_tables()
+    user_repo.reset_tables()
+    sub_repo.reset_tables()
+
+
+class FakeFetcher:
+    def __init__(self, responses: list[DiscoveryResult]) -> None:
+        self._responses = list(responses)
+
+    def discover(self, website: str, max_jobs: int | None = None) -> DiscoveryResult:
+        return self._responses.pop(0)
+
+
+class RecordingEmailProvider:
+    name = "mock_email"
+
+    def __init__(self, fail_modes: list[str] | None = None) -> None:
+        self.fail_modes = list(fail_modes or [])
+        self.sent_messages: list[OutboundEmail] = []
+
+    def send(self, message: OutboundEmail) -> SendResult:
+        mode = self.fail_modes.pop(0) if self.fail_modes else "ok"
+        if mode == "fail":
+            raise EmailDeliveryError("Simulated SMTP 550 temporary failure")
+        if mode == "uncertain":
+            raise UncertainDeliveryError("Simulated read timeout after provider accepted payload")
+        self.sent_messages.append(message)
+        return SendResult(
+            provider_name=self.name,
+            provider_message_id=f"msg-{len(self.sent_messages)}-{message.digest_id}",
+        )
+
+
+def _gh_candidate(job_id: int, title: str, first_published: str = "2026-11-01T00:00:00Z") -> RawJobCandidate:
+    payload = {
+        "id": job_id,
+        "title": title,
+        "absolute_url": f"https://boards.greenhouse.io/stripe/jobs/{job_id}",
+        "location": {"name": "Remote"},
+        "departments": [{"name": "Engineering"}],
+        "first_published": first_published,
+        "updated_at": first_published,
+        "content": f"<p>{title}</p>",
+    }
+    raw = json.dumps(payload, sort_keys=True)
+    return RawJobCandidate(
+        unique_key=f"greenhouse:{job_id}",
+        canonical_url=payload["absolute_url"],
+        content_type="json",
+        raw_content=raw,
+        content_hash=compute_content_hash(raw),
+        source_job_id=str(job_id),
+        parser_hint="greenhouse",
+    )
+
+
+def test_complete_manual_flow_and_no_duplicate_resends(repos, tmp_path: Path) -> None:
+    """Proves crawl -> extract -> store -> match -> email, and completed digests are never resent."""
+    job_repo, user_repo, sub_repo = repos
+    alice = user_repo.upsert_user(user_id="usr_alice", email="alice@example.com", display_name="Alice")
+    bob = user_repo.upsert_user(user_id="usr_bob", email="bob@example.com", display_name="Bob")
+
+    sub_repo.upsert_company(
+        company_id="stripe", name="Stripe", career_url="https://boards.greenhouse.io/stripe"
+    )
+    # Subscribe BEFORE crawl so both users see newly crawled jobs
+    sub_repo.subscribe(
+        user_id=alice["id"],
+        company_id="stripe",
+        target_jobs=["Backend"],
+        include_existing_jobs=False,
+        subscribed_at="2026-12-01T00:00:00+00:00",
+    )
+    sub_repo.subscribe(
+        user_id=bob["id"],
+        company_id="stripe",
+        target_jobs=["Sales"],
+        include_existing_jobs=True,
+        subscribed_at="2026-12-01T00:00:00+00:00",
+    )
+
+    c1 = _gh_candidate(1001, "Senior Backend Engineer")
+    c2 = _gh_candidate(1002, "Account Executive, AI Sales")
+    crawler = CrawlerService(
+        repository=job_repo,
+        fetcher=FakeFetcher(
+            [DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1, c2], is_complete=True)]
+        ),
+    )
+    provider = ConsoleFileEmailProvider(outbox_dir=tmp_path / "outbox")
+    notifier = NotificationService(
+        job_repo=job_repo,
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        email_provider=provider,
+        crawler_service=crawler,
+    )
+
+    # 1. Run full manual pipeline: crawl -> extract -> store -> match -> email
+    res = notifier.run_manual_pipeline(
+        ManualPipelineRequest(crawl_companies=True, digest_key="2026-12-06")
+    )
+    assert len(res.crawled_companies) == 1  # 2 subscribers, only 1 crawl!
+    assert res.crawled_companies[0].created_count == 2
+
+    by_user = {d.user_id: d for d in res.deliveries}
+    assert by_user["usr_alice"].status == "sent"
+    assert [j.title for j in by_user["usr_alice"].jobs] == ["Senior Backend Engineer"]
+    assert by_user["usr_bob"].status == "sent"
+    assert [j.title for j in by_user["usr_bob"].jobs] == ["Account Executive, AI Sales"]
+
+    # Persisted in User DB with exact included jobs
+    alice_digest = user_repo.get_digest("digest:usr_alice:2026-12-06")
+    assert alice_digest is not None
+    assert alice_digest["status"] == "sent"
+    assert len(alice_digest["included_jobs"]) == 1
+
+    # 2. Re-sending the SAME completed digest_key MUST NOT resend!
+    repeat_same_day = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")
+    assert repeat_same_day.status == "skipped_already_sent"
+
+    # 3. Sending the NEXT day's digest with no new jobs MUST NOT re-include already delivered jobs!
+    next_day = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-07")
+    assert next_day.status == "no_new_jobs"
+    assert next_day.job_count == 0
+
+
+def test_failed_delivery_can_be_retried_safely(repos) -> None:
+    job_repo, user_repo, sub_repo = repos
+    user_repo.upsert_user(user_id="usr_alice", email="alice@example.com")
+    sub_repo.upsert_company(
+        company_id="stripe", name="Stripe", career_url="https://boards.greenhouse.io/stripe"
+    )
+    sub_repo.subscribe(
+        user_id="usr_alice",
+        company_id="stripe",
+        target_jobs=["Backend"],
+        include_existing_jobs=True,
+    )
+
+    run_id = job_repo.start_crawl_run(
+        company_id="stripe", company_name=["Stripe"], career_url="https://boards.greenhouse.io/stripe"
+    )
+    job_repo.upsert_job(
+        company_id="stripe",
+        company_name=["Stripe"],
+        target_job=["Backend"],
+        unique_key="greenhouse:2001",
+        source_job_id="2001",
+        canonical_url="https://stripe.com/jobs/2001",
+        title="Backend Engineer",
+        location="Remote",
+        department="Engineering",
+        employment_type=None,
+        description_snippet=None,
+        details={},
+        content_hash="a" * 64,
+        extraction_method="structured_api:greenhouse",
+        posted_at="2026-12-01T00:00:00Z",
+        crawl_run_id=run_id,
+    )
+
+    provider = RecordingEmailProvider(fail_modes=["fail", "ok"])
+    notifier = NotificationService(
+        job_repo=job_repo,
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        email_provider=provider,
+    )
+
+    # Attempt 1 fails -> persisted as 'failed' with exact job list
+    r1 = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")
+    assert r1.status == "failed"
+    assert len(provider.sent_messages) == 0
+    stored = user_repo.get_digest("digest:usr_alice:2026-12-06")
+    assert stored is not None and stored["status"] == "failed"
+    assert len(stored["included_jobs"]) == 1
+
+    # Retry succeeds using the same stable digest_id
+    retries = notifier.retry_failed_digests(user_id="usr_alice")
+    assert len(retries) == 1
+    assert retries[0].status == "sent"
+    assert retries[0].digest_id == "digest:usr_alice:2026-12-06"
+    assert len(provider.sent_messages) == 1
+    assert provider.sent_messages[0].digest_id == "digest:usr_alice:2026-12-06"
+
+    # Retrying again finds 0 failed digests and does NOT resend
+    assert notifier.retry_failed_digests(user_id="usr_alice") == []
+    assert len(provider.sent_messages) == 1
+
+
+def test_late_discovered_job_remains_eligible_for_next_digest_regardless_of_posted_at(repos) -> None:
+    """Jobs discovered AFTER digest 1 (even with an older employer posted_at) appear in digest 2."""
+    job_repo, user_repo, sub_repo = repos
+    user_repo.upsert_user(user_id="usr_alice", email="alice@example.com")
+    sub_repo.upsert_company(
+        company_id="stripe", name="Stripe", career_url="https://boards.greenhouse.io/stripe"
+    )
+    sub_repo.subscribe(
+        user_id="usr_alice",
+        company_id="stripe",
+        target_jobs=[],
+        include_existing_jobs=False,
+        subscribed_at="2026-12-05T00:00:00+00:00",
+    )
+    run_id = job_repo.start_crawl_run(
+        company_id="stripe", company_name=["Stripe"], career_url="https://boards.greenhouse.io/stripe"
+    )
+    job_repo.upsert_job(
+        company_id="stripe",
+        company_name=["Stripe"],
+        target_job=[],
+        unique_key="greenhouse:3001",
+        source_job_id="3001",
+        canonical_url="https://stripe.com/jobs/3001",
+        title="Early Discovery Role",
+        location="Remote",
+        department="Eng",
+        employment_type=None,
+        description_snippet=None,
+        details={},
+        content_hash="b" * 64,
+        extraction_method="structured_api:greenhouse",
+        posted_at="2026-12-01T00:00:00Z",
+        crawl_run_id=run_id,
+        observed_at="2026-12-06T09:05:00+00:00",
+    )
+
+    provider = RecordingEmailProvider()
+    notifier = NotificationService(
+        job_repo=job_repo,
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        email_provider=provider,
+    )
+
+    # 10:00 a.m. Digest 1 picks up job 3001
+    d1 = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")
+    assert d1.status == "sent"
+    assert [j.unique_key for j in d1.jobs] == ["greenhouse:3001"]
+
+    # 10:15 a.m. Late-finishing crawl discovers job 3002 (whose employer posted_at is OLD: Nov 10!)
+    job_repo.upsert_job(
+        company_id="stripe",
+        company_name=["Stripe"],
+        target_job=[],
+        unique_key="greenhouse:3002",
+        source_job_id="3002",
+        canonical_url="https://stripe.com/jobs/3002",
+        title="Late Discovered Backdated Role",
+        location="Remote",
+        department="Eng",
+        employment_type=None,
+        description_snippet=None,
+        details={},
+        content_hash="c" * 64,
+        extraction_method="structured_api:greenhouse",
+        posted_at="2026-11-10T00:00:00Z",
+        crawl_run_id=run_id,
+        observed_at="2026-12-06T10:15:00+00:00",
+    )
+
+    # Next digest (2026-12-07) picks up ONLY job 3002 — not lost despite old posted_at!
+    d2 = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-07")
+    assert d2.status == "sent"
+    assert [j.unique_key for j in d2.jobs] == ["greenhouse:3002"]
+
+
+def test_crash_after_send_marks_ambiguous_and_prevents_blind_resend(repos, monkeypatch) -> None:
+    """If provider succeeds but recording sent status fails, mark ambiguous and refuse blind resend."""
+    job_repo, user_repo, sub_repo = repos
+    user_repo.upsert_user(user_id="usr_alice", email="alice@example.com")
+    sub_repo.upsert_company(
+        company_id="stripe", name="Stripe", career_url="https://boards.greenhouse.io/stripe"
+    )
+    sub_repo.subscribe(
+        user_id="usr_alice", company_id="stripe", target_jobs=[], include_existing_jobs=True
+    )
+    run_id = job_repo.start_crawl_run(
+        company_id="stripe", company_name=["Stripe"], career_url="https://boards.greenhouse.io/stripe"
+    )
+    job_repo.upsert_job(
+        company_id="stripe",
+        company_name=["Stripe"],
+        target_job=[],
+        unique_key="greenhouse:4001",
+        source_job_id="4001",
+        canonical_url="https://stripe.com/jobs/4001",
+        title="Infrastructure Engineer",
+        location="Remote",
+        department="Eng",
+        employment_type=None,
+        description_snippet=None,
+        details={},
+        content_hash="d" * 64,
+        extraction_method="structured_api:greenhouse",
+        posted_at="2026-12-01T00:00:00Z",
+        crawl_run_id=run_id,
+    )
+
+    provider = RecordingEmailProvider()
+    notifier = NotificationService(
+        job_repo=job_repo,
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        email_provider=provider,
+    )
+
+    # Simulate DB failure right after provider.send() succeeds
+    def _boom(**kwargs: Any):
+        raise RuntimeError("Simulated DB disconnect while recording sent status")
+
+    monkeypatch.setattr(user_repo, "mark_digest_sent", _boom)
+
+    r1 = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")
+    assert r1.status == "ambiguous"
+    assert len(provider.sent_messages) == 1  # Provider DID send once!
+
+    stored = user_repo.get_digest("digest:usr_alice:2026-12-06")
+    assert stored is not None and stored["status"] == "ambiguous"
+
+    # Subsequent send attempt MUST NOT blindly resend!
+    r2 = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")
+    assert r2.status == "skipped_ambiguous"
+    assert len(provider.sent_messages) == 1
+
+
+def test_notification_http_api_health_and_digests(repos, tmp_path: Path) -> None:
+    job_repo, user_repo, sub_repo = repos
+    app = create_app(
+        job_config=job_repo.config,
+        user_config=user_repo.config,
+        sub_config=sub_repo.config,
+        email_provider=ConsoleFileEmailProvider(outbox_dir=tmp_path / "outbox"),
+    )
+    client = TestClient(app)
+
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.json()["service"] == "notification"
+
+    digests = client.get("/digests")
+    assert digests.status_code == 200
+    assert digests.json() == []
