@@ -6,4 +6,5 @@ pydantic>=2.8.0,<3.0.0
 pymysql>=1.1.0,<2.0.0
 cryptography>=42.0.0
 python-dotenv>=1.0.0,<2.0.0
+google-cloud-tasks>=2.16.0,<3.0.0
 pytest>=8.3.0,<9.0.0

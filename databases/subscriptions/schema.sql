@@ -3,8 +3,8 @@ CREATE TABLE IF NOT EXISTS companies (
     name VARCHAR(200) NOT NULL,
     career_url VARCHAR(2048) NOT NULL,
     is_active TINYINT(1) NOT NULL DEFAULT 1,
-    created_at VARCHAR(40) NOT NULL,
-    updated_at VARCHAR(40) NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
     INDEX idx_companies_active (is_active)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
@@ -15,8 +15,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     target_jobs TEXT NOT NULL COMMENT 'JSON array of target job roles/keywords',
     include_existing_jobs TINYINT(1) NOT NULL DEFAULT 0 COMMENT '0=only_new after subscribed_at, 1=include existing active jobs',
     is_active TINYINT(1) NOT NULL DEFAULT 1,
-    subscribed_at VARCHAR(40) NOT NULL,
-    updated_at VARCHAR(40) NOT NULL,
+    subscribed_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
     UNIQUE KEY uq_subscriptions_user_company (user_id, company_id),
     INDEX idx_subscriptions_company_active (company_id, is_active),
     INDEX idx_subscriptions_user_active (user_id, is_active),

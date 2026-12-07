@@ -1,4 +1,4 @@
-"""MySQL repository for JobPostingTracker's Job database (V2 Steps 1-2)."""
+"""MySQL repository for JobPostingTracker's Job database (Unix epoch timestamps)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,9 +22,102 @@ SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 MAX_UNIQUE_KEY_LEN = 512
 
 
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+def utc_now_unix() -> int:
+    """Return current UTC timestamp as integer Unix epoch seconds."""
+    return int(time.time())
+
+
+def to_unix_timestamp(value: Any) -> Optional[int]:
+    """Convert int/float/datetime/ISO-8601 string into integer Unix epoch seconds."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        num = int(value)
+        if num > 100_000_000_000:  # milliseconds -> seconds
+            num //= 1000
+        return num
+    if isinstance(value, datetime):
+        dt = value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp())
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            num = int(float(cleaned))
+            if num > 100_000_000_000:
+                num //= 1000
+            return num
+        except ValueError:
+            pass
+        iso = cleaned.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return int(dt.timestamp())
+        except ValueError:
+            pass
+        for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%b %d, %Y", "%B %d, %Y", "%d %b %Y", "%d %B %Y"):
+            try:
+                dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
+                return int(dt.timestamp())
+            except ValueError:
+                continue
+    return None
+
+
+def migrate_timestamp_columns(
+    cur: Any,
+    table: str,
+    pk_col: str,
+    column_specs: dict[str, bool],
+) -> None:
+    """Convert legacy VARCHAR timestamp columns to BIGINT Unix epoch seconds in place.
+
+    column_specs maps column_name -> is_nullable (True for NULL, False for NOT NULL).
+    """
+    cur.execute(
+        """
+        SELECT COLUMN_NAME, DATA_TYPE
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s
+        """,
+        (table,),
+    )
+    types = {row["COLUMN_NAME"]: row["DATA_TYPE"].lower() for row in cur.fetchall()}
+
+    cols_to_migrate = [
+        col for col in column_specs if col in types and types[col] != "bigint"
+    ]
+    if not cols_to_migrate:
+        return
+
+    select_cols = ", ".join([pk_col, *cols_to_migrate])
+    cur.execute(f"SELECT {select_cols} FROM {table}")
+    rows = cur.fetchall()
+    now_ts = utc_now_unix()
+
+    for row in rows:
+        updates: list[str] = []
+        params: list[Any] = []
+        for col in cols_to_migrate:
+            converted = to_unix_timestamp(row[col])
+            if converted is None and not column_specs[col]:
+                converted = now_ts
+            updates.append(f"{col} = %s")
+            params.append(str(converted) if converted is not None else None)
+        params.append(row[pk_col])
+        cur.execute(
+            f"UPDATE {table} SET {', '.join(updates)} WHERE {pk_col} = %s",
+            params,
+        )
+
+    for col in cols_to_migrate:
+        null_sql = "NULL" if column_specs[col] else "NOT NULL"
+        cur.execute(f"ALTER TABLE {table} MODIFY COLUMN {col} BIGINT {null_sql}")
 
 
 def normalize_unique_key(unique_key: str) -> str:
@@ -60,7 +154,6 @@ def normalize_string_list(value: Optional[str | Sequence[str]]) -> list[str]:
             if cleaned:
                 items.append(cleaned)
 
-    # Deduplicate preserving order
     seen: set[str] = set()
     result: list[str] = []
     for item in items:
@@ -169,10 +262,10 @@ class JobRepository:
             with conn.cursor() as cur:
                 for stmt in statements:
                     cur.execute(stmt)
-                self._migrate_list_columns(cur)
+                self._migrate_columns(cur)
 
-    def _migrate_list_columns(self, cur: Any) -> None:
-        """Ensure existing jobs tables have target_job and JSON-list company_name columns."""
+    def _migrate_columns(self, cur: Any) -> None:
+        """Ensure list columns and Unix BIGINT timestamps on existing tables."""
         cur.execute(
             """
             SELECT COLUMN_NAME, DATA_TYPE
@@ -180,18 +273,15 @@ class JobRepository:
             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'jobs'
             """
         )
-        cols = {row["COLUMN_NAME"]: row["DATA_TYPE"] for row in cur.fetchall()}
+        cols = {row["COLUMN_NAME"]: row["DATA_TYPE"].lower() for row in cur.fetchall()}
 
         if "target_job" not in cols:
-            cur.execute(
-                "ALTER TABLE jobs ADD COLUMN target_job TEXT NOT NULL AFTER company_name"
-            )
+            cur.execute("ALTER TABLE jobs ADD COLUMN target_job TEXT NOT NULL AFTER company_name")
             cur.execute("UPDATE jobs SET target_job = '[]' WHERE target_job = '' OR target_job IS NULL")
 
         if cols.get("company_name") == "varchar":
             cur.execute("ALTER TABLE jobs MODIFY COLUMN company_name TEXT NOT NULL")
 
-        # Upgrade any legacy plain-string company_name rows into JSON arrays.
         cur.execute("SELECT id, company_name, target_job FROM jobs")
         for row in cur.fetchall():
             new_company = serialize_string_list(row["company_name"])
@@ -202,7 +292,6 @@ class JobRepository:
                     (new_company, new_target, row["id"]),
                 )
 
-        # Ensure crawl_runs and raw_snapshots company_name can also hold JSON lists
         for tbl in ("crawl_runs", "raw_snapshots"):
             cur.execute(
                 """
@@ -212,8 +301,24 @@ class JobRepository:
                 (tbl,),
             )
             col_row = cur.fetchone()
-            if col_row and col_row["DATA_TYPE"] == "varchar":
+            if col_row and col_row["DATA_TYPE"].lower() == "varchar":
                 cur.execute(f"ALTER TABLE {tbl} MODIFY COLUMN company_name TEXT NOT NULL")
+
+        migrate_timestamp_columns(
+            cur, "crawl_runs", "id", {"started_at": False, "finished_at": True}
+        )
+        migrate_timestamp_columns(cur, "raw_snapshots", "id", {"fetched_at": False})
+        migrate_timestamp_columns(
+            cur,
+            "jobs",
+            "id",
+            {
+                "posted_at": True,
+                "first_seen_at": False,
+                "last_seen_at": False,
+                "content_updated_at": False,
+            },
+        )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -229,10 +334,10 @@ class JobRepository:
         company_id: str,
         company_name: str | Sequence[str],
         career_url: str,
-        started_at: Optional[str] = None,
+        started_at: Optional[int | str | datetime] = None,
     ) -> str:
         run_id = str(uuid.uuid4())
-        ts = started_at or utc_now_iso()
+        ts = to_unix_timestamp(started_at) if started_at is not None else utc_now_unix()
         company_name_json = serialize_string_list(company_name)
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -259,9 +364,9 @@ class JobRepository:
         deactivated_count: int = 0,
         extraction_failed_count: int = 0,
         error_message: Optional[str] = None,
-        finished_at: Optional[str] = None,
+        finished_at: Optional[int | str | datetime] = None,
     ) -> None:
-        ts = finished_at or utc_now_iso()
+        ts = to_unix_timestamp(finished_at) if finished_at is not None else utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -318,10 +423,10 @@ class JobRepository:
         crawl_run_id: str,
         company_name: Optional[str | Sequence[str]] = None,
         target_job: Optional[str | Sequence[str]] = None,
-        observed_at: Optional[str] = None,
+        observed_at: Optional[int | str | datetime] = None,
     ) -> None:
-        """Update observation timestamp (and merge metadata lists if supplied) without altering content_updated_at."""
-        ts = observed_at or utc_now_iso()
+        """Update observation Unix timestamp without altering content_updated_at."""
+        ts = to_unix_timestamp(observed_at) if observed_at is not None else utc_now_unix()
         norm_key = normalize_unique_key(unique_key)
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -389,9 +494,9 @@ class JobRepository:
         extraction_method: Optional[str] = None,
         extraction_error: Optional[str] = None,
         crawl_run_id: Optional[str] = None,
-        fetched_at: Optional[str] = None,
+        fetched_at: Optional[int | str | datetime] = None,
     ) -> None:
-        ts = fetched_at or utc_now_iso()
+        ts = to_unix_timestamp(fetched_at) if fetched_at is not None else utc_now_unix()
         norm_key = normalize_unique_key(unique_key)
         company_name_json = serialize_string_list(company_name)
         with self._connect() as conn:
@@ -471,13 +576,14 @@ class JobRepository:
         details: dict[str, Any],
         content_hash: str,
         extraction_method: str,
-        posted_at: Optional[str],
+        posted_at: Optional[int | str | datetime],
         crawl_run_id: Optional[str],
         target_job: Optional[str | Sequence[str]] = None,
-        observed_at: Optional[str] = None,
+        observed_at: Optional[int | str | datetime] = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Insert or update a job. Stores company_name and target_job as JSON lists."""
-        ts = observed_at or utc_now_iso()
+        """Insert or update a job. All timestamps are stored as integer Unix epoch seconds."""
+        ts = to_unix_timestamp(observed_at) if observed_at is not None else utc_now_unix()
+        posted_unix = to_unix_timestamp(posted_at)
         norm_key = normalize_unique_key(unique_key)
         company_list = normalize_string_list(company_name)
         target_list = normalize_string_list(target_job)
@@ -523,7 +629,7 @@ class JobRepository:
                             details_json,
                             content_hash,
                             extraction_method,
-                            posted_at,
+                            posted_unix,
                             ts,
                             ts,
                             ts,
@@ -550,7 +656,7 @@ class JobRepository:
                             existing["employment_type"] != employment_type,
                             existing["description_snippet"] != description_snippet,
                             existing["details_json"] != details_json,
-                            existing["posted_at"] != posted_at,
+                            existing["posted_at"] != posted_unix,
                             existing["canonical_url"] != canonical_url,
                         ]
                     )
@@ -590,7 +696,7 @@ class JobRepository:
                                 details_json,
                                 content_hash,
                                 extraction_method,
-                                posted_at,
+                                posted_unix,
                                 ts,
                                 ts,
                                 crawl_run_id,
@@ -668,7 +774,7 @@ class JobRepository:
         *,
         company_id: Optional[str] = None,
         active_only: bool = True,
-        discovered_after: Optional[str] = None,
+        discovered_after: Optional[int | str | datetime] = None,
         limit: int = 50,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
@@ -679,9 +785,11 @@ class JobRepository:
             params.append(company_id)
         if active_only:
             clauses.append("is_active = 1")
-        if discovered_after:
-            clauses.append("first_seen_at > %s")
-            params.append(discovered_after)
+        if discovered_after is not None:
+            after_unix = to_unix_timestamp(discovered_after)
+            if after_unix is not None:
+                clauses.append("first_seen_at > %s")
+                params.append(after_unix)
 
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.extend([limit, offset])

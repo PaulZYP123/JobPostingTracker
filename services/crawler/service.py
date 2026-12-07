@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from databases.jobs.repository import JobRepository, utc_now_iso
+from databases.jobs.repository import JobRepository, utc_now_unix
 
 from .extractors import (
     CareerSiteFetcher,
@@ -297,7 +297,7 @@ class CrawlerService:
                     extraction_method=method,
                     posted_at=extracted.posted_at,
                     crawl_run_id=snap.get("last_crawl_run_id"),
-                    observed_at=utc_now_iso(),
+                    observed_at=utc_now_unix(),
                 )
                 self.repository.update_snapshot_extraction(
                     snapshot_id=snap["id"],

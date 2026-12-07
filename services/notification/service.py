@@ -127,6 +127,7 @@ class NotificationService:
                     scheduled_for=existing["scheduled_for"],
                     status="skipped_already_sent",
                     job_count=len(jobs),
+                    sent_at=existing.get("sent_at"),
                     provider_message_id=existing.get("provider_message_id"),
                     jobs=jobs,
                 )
@@ -178,7 +179,7 @@ class NotificationService:
         if user_id:
             return [self.send_digest_for_user(user_id=user_id, digest_key=digest_key)]
         results: list[DigestDeliveryResult] = []
-        for user in self.user_repo.list_users(active_only=True):
+        for user in self.user_repo.iter_active_users():
             results.append(self.send_digest_for_user(user_id=user["id"], digest_key=digest_key))
         return results
 
@@ -315,7 +316,7 @@ class NotificationService:
         # Provider accepted email. Now durably record success; if recording fails,
         # treat delivery outcome as ambiguous so we never blindly double-send.
         try:
-            self.user_repo.mark_digest_sent(
+            updated_digest = self.user_repo.mark_digest_sent(
                 digest_id=digest_id,
                 provider_message_id=send_result.provider_message_id,
             )
@@ -353,6 +354,7 @@ class NotificationService:
             scheduled_for=digest["scheduled_for"],
             status="sent",
             job_count=len(jobs),
+            sent_at=updated_digest.get("sent_at") if updated_digest else None,
             provider_name=send_result.provider_name,
             provider_message_id=send_result.provider_message_id,
             preview_path=send_result.preview_path,

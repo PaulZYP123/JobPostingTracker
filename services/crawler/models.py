@@ -6,7 +6,7 @@ from typing import Any, Optional
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
-from databases.jobs.repository import normalize_string_list
+from databases.jobs.repository import normalize_string_list, to_unix_timestamp
 
 
 class CrawlRequest(BaseModel):
@@ -81,9 +81,14 @@ class ExtractedJob(BaseModel):
     location: Optional[str] = Field(default=None, max_length=300)
     department: Optional[str] = Field(default=None, max_length=200)
     employment_type: Optional[str] = Field(default=None, max_length=100)
-    posted_at: Optional[str] = Field(default=None, max_length=100)
+    posted_at: Optional[int] = Field(default=None, description="Employer posting time as Unix epoch seconds.")
     description_snippet: Optional[str] = Field(default=None, max_length=2000)
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("posted_at", mode="before")
+    @classmethod
+    def _normalize_posted_at(cls, value: Any) -> Optional[int]:
+        return to_unix_timestamp(value)
 
     @field_validator("title")
     @classmethod
@@ -101,7 +106,7 @@ class ExtractedJob(BaseModel):
             raise ValueError("canonical_url must start with http:// or https://")
         return cleaned
 
-    @field_validator("location", "department", "employment_type", "posted_at", "source_job_id")
+    @field_validator("location", "department", "employment_type", "source_job_id")
     @classmethod
     def _clean_optional_text(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
@@ -111,7 +116,7 @@ class ExtractedJob(BaseModel):
 
 
 class JobRecord(BaseModel):
-    """Persisted job record returned by the API."""
+    """Persisted job record returned by the API (all timestamps are Unix epoch seconds)."""
 
     id: int
     company_id: str
@@ -128,10 +133,10 @@ class JobRecord(BaseModel):
     details: dict[str, Any] = Field(default_factory=dict)
     extraction_method: str
     is_active: bool
-    posted_at: Optional[str] = None
-    first_seen_at: str
-    last_seen_at: str
-    content_updated_at: str
+    posted_at: Optional[int] = None
+    first_seen_at: int
+    last_seen_at: int
+    content_updated_at: int
     last_crawl_run_id: Optional[str] = None
 
 

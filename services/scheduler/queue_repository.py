@@ -1,41 +1,37 @@
-"""MySQL-backed durable independent Crawl and Notification queues (V2 Step 5).
-
-Uses InnoDB transactions + `SELECT ... FOR UPDATE SKIP LOCKED` for safe concurrent
-workers, lease-expiry recovery on worker restarts, stable `task_key` deduplication,
-bounded retries with exponential backoff, and dead-letter (`failed`) inspection/requeue.
-"""
+"""MySQL queue audit & trigger repository using Unix epoch timestamps (V2 Step 5)."""
 
 from __future__ import annotations
 
 import json
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Literal, Optional
 
 import pymysql
 from pymysql.cursors import DictCursor
 
-from databases.jobs.repository import MySQLConfig
+from databases.jobs.repository import (
+    MySQLConfig,
+    migrate_timestamp_columns,
+    to_unix_timestamp,
+    utc_now_unix,
+)
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 QueueName = Literal["crawl", "notification"]
 
 
-def _utc_now(now: Optional[datetime] = None) -> datetime:
-    dt = now or datetime.now(timezone.utc)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc).replace(microsecond=0)
-
-
-def _iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat()
+def _resolve_unix(now: Optional[int | datetime] = None) -> int:
+    if now is None:
+        return utc_now_unix()
+    ts = to_unix_timestamp(now)
+    return ts if ts is not None else utc_now_unix()
 
 
 class QueueRepository:
-    """Manages independent crawl_tasks and notification_tasks queues plus schedule triggers."""
+    """Tracks schedule triggers and Cloud Tasks execution/dead-letter audit records in MySQL."""
 
     def __init__(self, config: Optional[MySQLConfig] = None) -> None:
         self.config = config or MySQLConfig.from_env(
@@ -75,6 +71,22 @@ class QueueRepository:
             with conn.cursor() as cur:
                 for stmt in statements:
                     cur.execute(stmt)
+                for tbl in ("crawl_tasks", "notification_tasks"):
+                    migrate_timestamp_columns(
+                        cur,
+                        tbl,
+                        "id",
+                        {
+                            "available_at": False,
+                            "lease_until": True,
+                            "created_at": False,
+                            "updated_at": False,
+                            "completed_at": True,
+                        },
+                    )
+                migrate_timestamp_columns(
+                    cur, "schedule_triggers", "trigger_key", {"triggered_at": False}
+                )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -103,9 +115,9 @@ class QueueRepository:
         schedule_date: str,
         timezone_name: str,
         enqueued_count: int,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> bool:
-        ts = _iso(_utc_now(now))
+        ts = _resolve_unix(now)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -138,11 +150,10 @@ class QueueRepository:
         payload: dict[str, Any],
         max_attempts: int = 3,
         task_key: Optional[str] = None,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Enqueue one crawl task for a company; returns (created_new, task)."""
         resolved_key = task_key or f"crawl:{company_id}:{schedule_date}"
-        ts = _iso(_utc_now(now))
+        ts = _resolve_unix(now)
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
         with self._connect() as conn:
@@ -180,11 +191,10 @@ class QueueRepository:
         payload: dict[str, Any],
         max_attempts: int = 3,
         task_key: Optional[str] = None,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Enqueue one notification task for a user digest; returns (created_new, task)."""
         resolved_key = task_key or f"notify:{user_id}:{digest_key}"
-        ts = _iso(_utc_now(now))
+        ts = _resolve_unix(now)
         payload_json = json.dumps(payload, sort_keys=True, ensure_ascii=False)
 
         with self._connect() as conn:
@@ -216,25 +226,20 @@ class QueueRepository:
                 row = cur.fetchone()
         return created, self._deserialize_task(row)
 
-    # --- Claim & Lease Recovery (supports worker restarts) ---
-
     def claim_next_task(
         self,
         queue: QueueName,
         *,
         worker_id: str,
         lease_seconds: int = 300,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> Optional[dict[str, Any]]:
-        """Atomically claim the next ready task (or reclaim an expired processing lease)."""
         table = self._table(queue)
-        now_dt = _utc_now(now)
-        now_iso = _iso(now_dt)
-        lease_iso = _iso(now_dt + timedelta(seconds=lease_seconds))
+        now_ts = _resolve_unix(now)
+        lease_ts = now_ts + lease_seconds
 
         with self._connect() as conn:
             with conn.cursor() as cur:
-                # 1. Reclaim expired leases from crashed/restarted workers
                 cur.execute(
                     f"""
                     UPDATE {table}
@@ -247,10 +252,8 @@ class QueueRepository:
                       AND lease_until IS NOT NULL
                       AND lease_until <= %s
                     """,
-                    (now_iso, now_iso),
+                    (now_ts, now_ts),
                 )
-
-                # 2. Claim oldest ready pending task without blocking sibling workers
                 cur.execute(
                     f"""
                     SELECT * FROM {table}
@@ -259,7 +262,7 @@ class QueueRepository:
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                     """,
-                    (now_iso,),
+                    (now_ts,),
                 )
                 row = cur.fetchone()
                 if row is None:
@@ -275,7 +278,7 @@ class QueueRepository:
                         updated_at = %s
                     WHERE id = %s
                     """,
-                    (worker_id, lease_iso, now_iso, row["id"]),
+                    (worker_id, lease_ts, now_ts, row["id"]),
                 )
                 cur.execute(f"SELECT * FROM {table} WHERE id = %s", (row["id"],))
                 claimed = cur.fetchone()
@@ -287,9 +290,9 @@ class QueueRepository:
         *,
         crawl_run_id: Optional[str],
         crawl_status: str,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> dict[str, Any]:
-        ts = _iso(_utc_now(now))
+        ts = _resolve_unix(now)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -315,9 +318,9 @@ class QueueRepository:
         task_id: int,
         *,
         delivery_status: str,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> dict[str, Any]:
-        ts = _iso(_utc_now(now))
+        ts = _resolve_unix(now)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -348,12 +351,10 @@ class QueueRepository:
         crawl_run_id: Optional[str] = None,
         crawl_status: Optional[str] = None,
         delivery_status: Optional[str] = None,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> dict[str, Any]:
-        """Record a task failure; re-enqueue with exponential backoff if attempts < max_attempts, else dead-letter."""
         table = self._table(queue)
-        now_dt = _utc_now(now)
-        now_iso = _iso(now_dt)
+        now_ts = _resolve_unix(now)
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -366,7 +367,7 @@ class QueueRepository:
                 if can_retry:
                     delay = base_backoff_seconds * (2 ** max(int(row["attempts"]) - 1, 0))
                     next_status = "pending"
-                    next_available = _iso(now_dt + timedelta(seconds=delay))
+                    next_available = now_ts + delay
                 else:
                     next_status = "failed"
                     next_available = row["available_at"]
@@ -391,7 +392,7 @@ class QueueRepository:
                             crawl_run_id,
                             crawl_status,
                             error_message[:2000],
-                            now_iso,
+                            now_ts,
                             task_id,
                         ),
                     )
@@ -413,7 +414,7 @@ class QueueRepository:
                             next_available,
                             delivery_status,
                             error_message[:2000],
-                            now_iso,
+                            now_ts,
                             task_id,
                         ),
                     )
@@ -427,11 +428,10 @@ class QueueRepository:
         task_id: int,
         *,
         extra_attempts: int = 1,
-        now: Optional[datetime] = None,
+        now: Optional[int | datetime] = None,
     ) -> Optional[dict[str, Any]]:
-        """Manually move a dead-letter ('failed') task back to pending."""
         table = self._table(queue)
-        now_iso = _iso(_utc_now(now))
+        now_ts = _resolve_unix(now)
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT * FROM {table} WHERE id = %s", (task_id,))
@@ -450,7 +450,7 @@ class QueueRepository:
                         updated_at = %s
                     WHERE id = %s
                     """,
-                    (new_max, now_iso, now_iso, task_id),
+                    (new_max, now_ts, now_ts, task_id),
                 )
                 cur.execute(f"SELECT * FROM {table} WHERE id = %s", (task_id,))
                 updated = cur.fetchone()

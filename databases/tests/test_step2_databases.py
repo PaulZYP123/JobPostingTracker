@@ -81,6 +81,10 @@ def test_job_db_stores_company_name_and_target_job_as_lists(job_repo: JobReposit
     assert isinstance(created["target_job"], list)
     assert created["company_name"] == ["Stripe", "Stripe Inc."]
     assert created["target_job"] == ["Backend Engineer", "Software Engineer"]
+    assert isinstance(created["posted_at"], int)
+    assert isinstance(created["first_seen_at"], int)
+    assert isinstance(created["last_seen_at"], int)
+    assert isinstance(created["content_updated_at"], int)
 
     # Touching unchanged job merges any new target_job tags cleanly without duplicates.
     job_repo.touch_unchanged_job(
@@ -245,6 +249,11 @@ def test_new_subscriber_policy_only_new_vs_include_existing(
         discovered_after=None if alice_sub["include_existing_jobs"] else alice_sub["subscribed_at"],
     )
     assert [j["source_job_id"] for j in alice_jobs] == ["new1"]
+    assert isinstance(alice["created_at"], int)
+    assert alice["last_notified_at"] is None
+    assert isinstance(alice_sub["subscribed_at"], int)
+    assert isinstance(alice_jobs[0]["first_seen_at"], int)
+    assert alice_jobs[0]["first_seen_at"] > alice_sub["subscribed_at"]
 
     # Bob (include_existing) receives both existing and newly discovered active jobs.
     bob_jobs = job_repo.list_jobs(

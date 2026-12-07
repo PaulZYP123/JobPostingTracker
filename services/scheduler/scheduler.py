@@ -1,4 +1,4 @@
-"""Timezone-aware Scheduler service supporting daily (9am/10am) and hourly (end-of-hour) modes (V2 Step 5)."""
+"""Timezone-aware Scheduler enqueueing tasks into GCP Cloud Tasks (V2 Step 5)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 from services.notification.service import make_digest_id
 
+from .cloud_tasks_client import CloudTasksDispatcher, TaskDispatcher
 from .queue_repository import QueueRepository
 
 
@@ -20,20 +21,18 @@ ScheduleMode = Literal["daily", "hourly"]
 
 @dataclass(frozen=True)
 class SchedulerConfig:
-    mode: ScheduleMode = "hourly"
+    mode: ScheduleMode = "daily"
     timezone_name: str = "America/New_York"
     crawl_hour: int = 9
-    crawl_minute: int = 55
+    crawl_minute: int = 0
     digest_hour: int = 10
-    digest_minute: int = 59
+    digest_minute: int = 0
     max_attempts: int = 3
-    lease_seconds: int = 300
-    base_backoff_seconds: int = 30
     poll_seconds: int = 15
 
     @classmethod
     def from_env(cls) -> "SchedulerConfig":
-        raw_mode = os.getenv("SCHEDULER_MODE", "hourly").strip().lower()
+        raw_mode = os.getenv("SCHEDULER_MODE", "daily").strip().lower()
         mode: ScheduleMode = "hourly" if raw_mode == "hourly" else "daily"
         default_crawl_min = "55" if mode == "hourly" else "0"
         default_digest_min = "59" if mode == "hourly" else "0"
@@ -45,8 +44,6 @@ class SchedulerConfig:
             digest_hour=int(os.getenv("SCHEDULER_DIGEST_HOUR", "10")),
             digest_minute=int(os.getenv("SCHEDULER_DIGEST_MINUTE", default_digest_min)),
             max_attempts=int(os.getenv("QUEUE_MAX_ATTEMPTS", "3")),
-            lease_seconds=int(os.getenv("QUEUE_LEASE_SECONDS", "300")),
-            base_backoff_seconds=int(os.getenv("QUEUE_BACKOFF_SECONDS", "30")),
             poll_seconds=int(os.getenv("SCHEDULER_POLL_SECONDS", "15")),
         )
 
@@ -65,7 +62,7 @@ class SchedulerConfig:
 
 
 class SchedulerService:
-    """Enqueues 1 task per company crawl and 1 task per user digest on daily or hourly schedules."""
+    """Enqueues 1 Cloud Task per company crawl and 1 Cloud Task per active user digest."""
 
     def __init__(
         self,
@@ -73,11 +70,13 @@ class SchedulerService:
         queue_repo: QueueRepository,
         sub_repo: SubscriptionRepository,
         user_repo: UserRepository,
+        dispatcher: Optional[TaskDispatcher] = None,
         config: Optional[SchedulerConfig] = None,
     ) -> None:
         self.queue_repo = queue_repo
         self.sub_repo = sub_repo
         self.user_repo = user_repo
+        self.dispatcher: TaskDispatcher = dispatcher or CloudTasksDispatcher()
         self.config = config or SchedulerConfig.from_env()
         self.tz = ZoneInfo(self.config.timezone_name)
 
@@ -97,35 +96,43 @@ class SchedulerService:
         max_jobs_per_company: Optional[int] = None,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        """Enqueue one crawl task per subscribed active company."""
+        """Enqueue one Cloud Task per subscribed active company."""
         window_key = schedule_date or self.local_window_key(now)
         companies = self.sub_repo.list_companies_to_crawl()
         tasks: list[dict[str, Any]] = []
         created_count = 0
 
         for comp in companies:
+            task_key = f"crawl:{comp['company_id']}:{window_key}"
             payload: dict[str, Any] = {
                 "company_id": comp["company_id"],
                 "company_name": comp["company_name"],
                 "website": comp["career_url"],
                 "target_job": comp["target_job"],
                 "subscriber_count": comp["subscriber_count"],
+                "schedule_date": window_key,
             }
             if max_jobs_per_company is not None:
                 payload["max_jobs"] = max_jobs_per_company
 
-            created, task = self.queue_repo.enqueue_crawl_task(
+            created, task_info = self.dispatcher.enqueue(
+                "crawl", task_key=task_key, payload=payload
+            )
+            # Track enqueued task in lightweight audit table for history & dead-letter visibility
+            self.queue_repo.enqueue_crawl_task(
                 company_id=comp["company_id"],
                 schedule_date=window_key,
                 payload=payload,
                 max_attempts=self.config.max_attempts,
+                task_key=task_key,
                 now=now,
             )
             if created:
                 created_count += 1
-            tasks.append(task)
+            tasks.append(task_info)
 
         return {
+            "backend": self.dispatcher.backend_name,
             "schedule_date": window_key,
             "companies_considered": len(companies),
             "enqueued_new": created_count,
@@ -139,45 +146,52 @@ class SchedulerService:
         user_id: Optional[str] = None,
         now: Optional[datetime] = None,
     ) -> dict[str, Any]:
-        """Enqueue one notification task per active user for the digest window."""
+        """Enqueue one Cloud Task per active user (paginated via iter_active_users)."""
         resolved_key = digest_key or self.local_window_key(now)
         if user_id:
             u = self.user_repo.get_user(user_id)
             users = [u] if (u and u["is_active"]) else []
         else:
-            users = self.user_repo.list_users(active_only=True)
+            users = self.user_repo.iter_active_users()
 
         tasks: list[dict[str, Any]] = []
         created_count = 0
 
         for user in users:
             digest_id = make_digest_id(user["id"], resolved_key)
-            created, task = self.queue_repo.enqueue_notification_task(
+            task_key = f"notify:{user['id']}:{resolved_key}"
+            payload = {
+                "user_id": user["id"],
+                "email": user["email"],
+                "digest_key": resolved_key,
+                "digest_id": digest_id,
+            }
+            created, task_info = self.dispatcher.enqueue(
+                "notification", task_key=task_key, payload=payload
+            )
+            self.queue_repo.enqueue_notification_task(
                 user_id=user["id"],
                 digest_key=resolved_key,
                 digest_id=digest_id,
-                payload={
-                    "user_id": user["id"],
-                    "email": user["email"],
-                    "digest_key": resolved_key,
-                    "digest_id": digest_id,
-                },
+                payload=payload,
                 max_attempts=self.config.max_attempts,
+                task_key=task_key,
                 now=now,
             )
             if created:
                 created_count += 1
-            tasks.append(task)
+            tasks.append(task_info)
 
         return {
+            "backend": self.dispatcher.backend_name,
             "digest_key": resolved_key,
-            "users_considered": len(users),
+            "users_considered": len(tasks),
             "enqueued_new": created_count,
             "tasks": tasks,
         }
 
     def tick(self, now: Optional[datetime] = None) -> dict[str, Any]:
-        """Evaluate current time in configured timezone and trigger crawl/digest once per window."""
+        """Evaluate current time in configured timezone and enqueue Cloud Tasks once per window."""
         utc_now = now or datetime.now(timezone.utc)
         if utc_now.tzinfo is None:
             utc_now = utc_now.replace(tzinfo=timezone.utc)
@@ -199,9 +213,10 @@ class SchedulerService:
             )
 
         triggered: dict[str, Any] = {
+            "backend": self.dispatcher.backend_name,
             "mode": self.config.mode,
             "window_key": window_key,
-            "local_time": local_now.isoformat(),
+            "unix_time": int(utc_now.timestamp()),
             "timezone": self.config.timezone_name,
             "crawl_triggered": False,
             "digest_triggered": False,
@@ -223,8 +238,8 @@ class SchedulerService:
             triggered["crawl_triggered"] = True
             triggered["crawl_enqueued"] = res["enqueued_new"]
             print(
-                f"=== SCHEDULER [{self.config.mode.upper()} CRAWL] {window_key} "
-                f"({self.config.timezone_name}) | enqueued={res['enqueued_new']} company crawl task(s) ===",
+                f"=== CLOUD TASKS SCHEDULER [{self.config.mode.upper()} CRAWL] {window_key} "
+                f"({self.config.timezone_name}) | enqueued={res['enqueued_new']} ===",
                 flush=True,
             )
 
@@ -242,8 +257,8 @@ class SchedulerService:
             triggered["digest_triggered"] = True
             triggered["digest_enqueued"] = res["enqueued_new"]
             print(
-                f"=== SCHEDULER [{self.config.mode.upper()} DIGEST] {window_key} "
-                f"({self.config.timezone_name}) | enqueued={res['enqueued_new']} user notification task(s) ===",
+                f"=== CLOUD TASKS SCHEDULER [{self.config.mode.upper()} DIGEST] {window_key} "
+                f"({self.config.timezone_name}) | enqueued={res['enqueued_new']} ===",
                 flush=True,
             )
 

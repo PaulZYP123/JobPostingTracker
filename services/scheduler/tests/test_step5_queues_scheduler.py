@@ -1,10 +1,10 @@
-"""Verification tests for V2 Roadmap Step 5: Independent Queues & Scheduling against MySQL."""
+"""Verification tests for V2 Roadmap Step 5: GCP Cloud Tasks Queues & Scheduling against MySQL."""
 
 from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -23,15 +23,18 @@ from services.notification.providers import (
     OutboundEmail,
     SendResult,
 )
-from services.notification.service import NotificationService, make_digest_id
 from services.scheduler.app import create_app
+from services.scheduler.cloud_tasks_client import (
+    CloudTasksConfig,
+    InMemoryCloudTasksDispatcher,
+)
 from services.scheduler.queue_repository import QueueRepository
 from services.scheduler.scheduler import SchedulerConfig, SchedulerService
-from services.scheduler.workers import CrawlWorker, NotificationWorker
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 load_dotenv(REPO_ROOT / ".env")
+TEST_TOKEN = "test-cloud-tasks-secret-token"
 
 
 @pytest.fixture()
@@ -65,8 +68,6 @@ def env_repos():
 
 
 class RoutingFetcher:
-    """Returns canned DiscoveryResults or exceptions per website URL."""
-
     def __init__(self, responses_by_url: dict[str, list[DiscoveryResult | Exception]]) -> None:
         self._map = {k: list(v) for k, v in responses_by_url.items()}
 
@@ -116,6 +117,28 @@ def _gh_candidate(company_slug: str, job_id: int, title: str) -> RawJobCandidate
     )
 
 
+def _dispatch_next_cloud_task(
+    client: TestClient,
+    dispatcher: InMemoryCloudTasksDispatcher,
+    queue: str,
+):
+    """Simulate GCP Cloud Tasks pushing the next queued HTTP task to /tasks/{queue}."""
+    task = dispatcher.pop_next(queue)
+    assert task is not None
+    res = client.post(
+        f"/tasks/{queue}",
+        json=task["payload"],
+        headers={
+            "X-CloudTasks-Token": TEST_TOKEN,
+            "X-CloudTasks-TaskRetryCount": str(task["retry_count"]),
+            "X-CloudTasks-TaskName": task["cloud_task_name"],
+        },
+    )
+    if res.status_code >= 500:
+        dispatcher.requeue_on_failure(queue, task, res.text)
+    return res
+
+
 def test_timezone_schedule_9am_crawl_and_10am_digest_once_per_day(env_repos) -> None:
     _, user_repo, sub_repo, queue_repo = env_repos
     user_repo.upsert_user(user_id="usr_1", email="u1@example.com")
@@ -123,15 +146,16 @@ def test_timezone_schedule_9am_crawl_and_10am_digest_once_per_day(env_repos) -> 
     sub_repo.upsert_company(
         company_id="google", name="Google", career_url="https://boards.greenhouse.io/google"
     )
-    # Two users follow Google -> still only 1 company crawl task at 9 a.m.
     sub_repo.subscribe(user_id="usr_1", company_id="google", include_existing_jobs=True)
     sub_repo.subscribe(user_id="usr_2", company_id="google", include_existing_jobs=True)
 
     tz = ZoneInfo("America/New_York")
+    dispatcher = InMemoryCloudTasksDispatcher()
     scheduler = SchedulerService(
         queue_repo=queue_repo,
         sub_repo=sub_repo,
         user_repo=user_repo,
+        dispatcher=dispatcher,
         config=SchedulerConfig(
             mode="daily",
             timezone_name="America/New_York",
@@ -142,35 +166,55 @@ def test_timezone_schedule_9am_crawl_and_10am_digest_once_per_day(env_repos) -> 
         ),
     )
 
-    # 08:59 NY -> neither fires
-    t_859 = datetime(2026, 12, 7, 8, 59, tzinfo=tz)
-    r0 = scheduler.tick(now=t_859)
-    assert not r0["crawl_triggered"] and not r0["digest_triggered"]
+    assert not scheduler.tick(now=datetime(2026, 12, 7, 8, 59, tzinfo=tz))["crawl_triggered"]
 
-    # 09:00 NY -> 1 crawl task enqueued for Google; digest not yet
-    t_900 = datetime(2026, 12, 7, 9, 0, tzinfo=tz)
-    r1 = scheduler.tick(now=t_900)
+    r1 = scheduler.tick(now=datetime(2026, 12, 7, 9, 0, tzinfo=tz))
     assert r1["crawl_triggered"] and r1["crawl_enqueued"] == 1
     assert not r1["digest_triggered"]
+    assert isinstance(r1["unix_time"], int)
+    assert r1["unix_time"] == int(datetime(2026, 12, 7, 9, 0, tzinfo=tz).timestamp())
 
-    # 09:05 NY -> idempotent, does NOT double-enqueue
-    t_905 = datetime(2026, 12, 7, 9, 5, tzinfo=tz)
-    r2 = scheduler.tick(now=t_905)
+    # Repeated tick at 09:05 does NOT double-enqueue
+    r2 = scheduler.tick(now=datetime(2026, 12, 7, 9, 5, tzinfo=tz))
     assert not r2["crawl_triggered"] and not r2["digest_triggered"]
 
-    # 10:00 NY -> 2 user digest tasks enqueued (1 per active user)
-    t_1000 = datetime(2026, 12, 7, 10, 0, tzinfo=tz)
-    r3 = scheduler.tick(now=t_1000)
-    assert not r3["crawl_triggered"]
+    # 10:00 NY -> 2 independent user notification Cloud Tasks enqueued
+    r3 = scheduler.tick(now=datetime(2026, 12, 7, 10, 0, tzinfo=tz))
     assert r3["digest_triggered"] and r3["digest_enqueued"] == 2
+    assert not scheduler.tick(now=datetime(2026, 12, 7, 10, 15, tzinfo=tz))["digest_triggered"]
 
-    # 10:15 NY -> idempotent, does NOT double-enqueue
-    t_1015 = datetime(2026, 12, 7, 10, 15, tzinfo=tz)
-    r4 = scheduler.tick(now=t_1015)
-    assert not r4["digest_triggered"]
+    assert len(dispatcher.list_pending_tasks("crawl")) == 1
+    assert len(dispatcher.list_pending_tasks("notification")) == 2
+    triggers = queue_repo.list_triggers(limit=10)
+    assert len(triggers) == 2
+    assert all(isinstance(t["triggered_at"], int) for t in triggers)
 
-    assert queue_repo.queue_stats("crawl")["pending"] == 1
-    assert queue_repo.queue_stats("notification")["pending"] == 2
+
+def test_digest_scheduling_paginates_active_users(env_repos) -> None:
+    _, user_repo, sub_repo, queue_repo = env_repos
+    active_ids = {f"usr_{index:03d}" for index in range(102)}
+    for user_id in sorted(active_ids):
+        user_repo.upsert_user(user_id=user_id, email=f"{user_id}@example.com")
+    inactive_id = "usr_050"
+    user_repo.update_user(inactive_id, is_active=False)
+    active_ids.remove(inactive_id)
+
+    dispatcher = InMemoryCloudTasksDispatcher()
+    scheduler = SchedulerService(
+        queue_repo=queue_repo,
+        sub_repo=sub_repo,
+        user_repo=user_repo,
+        dispatcher=dispatcher,
+    )
+    result = scheduler.enqueue_scheduled_digests(digest_key="2026-12-07")
+    assert result["users_considered"] == result["enqueued_new"] == len(active_ids)
+    assert {task["payload"]["user_id"] for task in result["tasks"]} == active_ids
+
+    # Cloud Tasks task-name deduplication prevents duplicates on repeat enqueue
+    repeated = scheduler.enqueue_scheduled_digests(digest_key="2026-12-07")
+    assert repeated["users_considered"] == len(active_ids)
+    assert repeated["enqueued_new"] == 0
+    assert len(dispatcher.list_pending_tasks("notification", limit=200)) == len(active_ids)
 
 
 def test_hourly_end_of_hour_schedule_triggers_once_per_hour(env_repos) -> None:
@@ -182,10 +226,12 @@ def test_hourly_end_of_hour_schedule_triggers_once_per_hour(env_repos) -> None:
     sub_repo.subscribe(user_id="usr_allan", company_id="google", include_existing_jobs=True)
 
     tz = ZoneInfo("America/New_York")
+    dispatcher = InMemoryCloudTasksDispatcher()
     scheduler = SchedulerService(
         queue_repo=queue_repo,
         sub_repo=sub_repo,
         user_repo=user_repo,
+        dispatcher=dispatcher,
         config=SchedulerConfig(
             mode="hourly",
             timezone_name="America/New_York",
@@ -194,35 +240,29 @@ def test_hourly_end_of_hour_schedule_triggers_once_per_hour(env_repos) -> None:
         ),
     )
 
-    # 18:54 -> neither fires
     r0 = scheduler.tick(now=datetime(2026, 12, 7, 18, 54, tzinfo=tz))
     assert not r0["crawl_triggered"] and not r0["digest_triggered"]
 
-    # 18:55 -> hourly crawl fires once for 2026-12-07-18
     r1 = scheduler.tick(now=datetime(2026, 12, 7, 18, 55, tzinfo=tz))
     assert r1["crawl_triggered"] and r1["crawl_enqueued"] == 1
     assert not r1["digest_triggered"]
 
-    # 18:59 -> hourly digest fires once for 2026-12-07-18; crawl does NOT re-fire
     r2 = scheduler.tick(now=datetime(2026, 12, 7, 18, 59, tzinfo=tz))
-    assert not r2["crawl_triggered"]
-    assert r2["digest_triggered"] and r2["digest_enqueued"] == 1
+    assert not r2["crawl_triggered"] and r2["digest_triggered"] and r2["digest_enqueued"] == 1
 
-    # 18:59:30 -> idempotent, neither re-fires
     r3 = scheduler.tick(now=datetime(2026, 12, 7, 18, 59, 30, tzinfo=tz))
     assert not r3["crawl_triggered"] and not r3["digest_triggered"]
 
-    # Next hour 19:55 and 19:59 -> fires again for 2026-12-07-19!
     r4 = scheduler.tick(now=datetime(2026, 12, 7, 19, 55, tzinfo=tz))
     assert r4["crawl_triggered"] and r4["window_key"] == "2026-12-07-19"
     r5 = scheduler.tick(now=datetime(2026, 12, 7, 19, 59, tzinfo=tz))
     assert r5["digest_triggered"] and r5["window_key"] == "2026-12-07-19"
 
-    assert queue_repo.queue_stats("crawl")["pending"] == 2
-    assert queue_repo.queue_stats("notification")["pending"] == 2
+    assert len(dispatcher.list_pending_tasks("crawl")) == 2
+    assert len(dispatcher.list_pending_tasks("notification")) == 2
 
 
-def test_bounded_retries_and_dead_letter_requeue(env_repos) -> None:
+def test_cloud_tasks_bounded_retries_auth_and_dead_letter_requeue(env_repos) -> None:
     job_repo, user_repo, sub_repo, queue_repo = env_repos
     sub_repo.upsert_company(
         company_id="flakyco", name="FlakyCo", career_url="https://boards.greenhouse.io/flakyco"
@@ -237,54 +277,59 @@ def test_bounded_retries_and_dead_letter_requeue(env_repos) -> None:
                 RuntimeError("503 down #1"),
                 RuntimeError("503 down #2"),
                 RuntimeError("503 down #3"),
-                DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1], is_complete=True),
+                DiscoveryResult(
+                    strategy_used="structured_api:greenhouse", candidates=[c1], is_complete=True
+                ),
             ]
         }
     )
-    crawler = CrawlerService(repository=job_repo, fetcher=fetcher)
-    worker = CrawlWorker(
-        queue_repo=queue_repo,
-        crawler_service=crawler,
-        base_backoff_seconds=0,
+    dispatcher = InMemoryCloudTasksDispatcher(max_attempts=3)
+    app = create_app(
+        job_config=job_repo.config,
+        user_config=user_repo.config,
+        sub_config=sub_repo.config,
+        queue_config=queue_repo.config,
+        scheduler_config=SchedulerConfig(max_attempts=3),
+        cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token=TEST_TOKEN),
+        dispatcher=dispatcher,
+        crawler_service=CrawlerService(repository=job_repo, fetcher=fetcher),
+        email_provider=MockEmailProvider(),
+        start_background_loops=False,
     )
+    client = TestClient(app)
 
-    _, task = queue_repo.enqueue_crawl_task(
-        company_id="flakyco",
-        schedule_date="2026-12-07",
-        payload={
+    # Unauthorized request to /tasks/crawl is rejected with 401
+    unauth = client.post(
+        "/tasks/crawl",
+        json={
+            "task_key": "crawl:flakyco:2026-12-07",
             "company_id": "flakyco",
             "company_name": ["FlakyCo"],
             "website": "https://boards.greenhouse.io/flakyco",
-            "target_job": [],
         },
-        max_attempts=3,
     )
+    assert unauth.status_code == 401
 
-    # Attempt 1 & 2 fail -> still pending for retry
-    a1 = worker.process_one()
-    assert a1 is not None and a1["status"] == "pending" and a1["attempts"] == 1
-    a2 = worker.process_one()
-    assert a2 is not None and a2["status"] == "pending" and a2["attempts"] == 2
-    # Attempt 3 exhausts max_attempts=3 -> terminal 'failed' (dead-letter)
-    a3 = worker.process_one()
-    assert a3 is not None and a3["status"] == "failed" and a3["attempts"] == 3
-    assert "503 down #3" in (a3["last_error"] or "")
-    assert a3["crawl_run_id"] is not None
+    # Enqueue via API -> fails 3 times returning HTTP 503 (triggering Cloud Tasks retries)
+    client.post("/schedule/trigger-crawl", json={"schedule_date": "2026-12-07"})
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 503
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 503
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 503
 
-    # No more automatic retries once in dead-letter
-    assert worker.process_one() is None
+    # After 3 attempts -> exhausted in Cloud Tasks & recorded in dead-letter audit
+    assert len(dispatcher.dead_letter["crawl"]) == 1
+    dlq = client.get("/queues/dead-letter").json()
+    assert len(dlq["crawl_failed"]) == 1
+    failed_id = dlq["crawl_failed"][0]["id"]
 
-    # Manual requeue succeeds on attempt 4 and tracks completed crawl_run_id
-    requeued = queue_repo.requeue_failed_task("crawl", task["id"], extra_attempts=1)
-    assert requeued is not None and requeued["status"] == "pending"
-    a4 = worker.process_one()
-    assert a4 is not None and a4["status"] == "completed"
-    assert a4["crawl_status"] == "completed"
+    # Manual requeue pushes a fresh Cloud Task and succeeds on next dispatch
+    req_res = client.post(f"/queues/requeue/crawl/{failed_id}")
+    assert req_res.status_code == 200 and req_res.json()["requeued"] is True
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 200
     assert len(job_repo.list_jobs(company_id="flakyco")) == 1
 
 
-def test_slow_crawl_at_digest_time_carries_late_discoveries_to_next_digest(env_repos) -> None:
-    """10 a.m. digest sends available results immediately; slow crawl's jobs appear in next digest."""
+def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) -> None:
     job_repo, user_repo, sub_repo, queue_repo = env_repos
     user_repo.upsert_user(user_id="usr_allan", email="allan@example.com")
     sub_repo.upsert_company(
@@ -314,172 +359,54 @@ def test_slow_crawl_at_digest_time_carries_late_discoveries_to_next_digest(env_r
             ],
         }
     )
-    crawler = CrawlerService(repository=job_repo, fetcher=fetcher)
     provider = MockEmailProvider()
-    notifier = NotificationService(
-        job_repo=job_repo,
-        user_repo=user_repo,
-        sub_repo=sub_repo,
-        email_provider=provider,
-        crawler_service=crawler,
-    )
-    scheduler = SchedulerService(queue_repo=queue_repo, sub_repo=sub_repo, user_repo=user_repo)
-    crawl_worker = CrawlWorker(queue_repo=queue_repo, crawler_service=crawler, base_backoff_seconds=0)
-    notify_worker = NotificationWorker(
-        queue_repo=queue_repo, notification_service=notifier, base_backoff_seconds=0
-    )
-
-    # 09:00 a.m.: enqueue both company crawls, but only fastco finishes before 10:00 a.m.
-    scheduler.enqueue_scheduled_crawls(schedule_date="2026-12-07")
-    first_crawl = crawl_worker.process_one()
-    assert first_crawl is not None and first_crawl["company_id"] == "fastco"
-    assert first_crawl["status"] == "completed"
-
-    # 10:00 a.m.: digest runs while slowco is STILL pending/running -> delivers fastco immediately!
-    scheduler.enqueue_scheduled_digests(digest_key="2026-12-07")
-    d1_task = notify_worker.process_one()
-    assert d1_task is not None and d1_task["status"] == "completed"
-    assert d1_task["delivery_status"] == "sent"
-    assert len(provider.sent) == 1
-    assert "Fast Backend Role" in provider.sent[0].text_body
-    assert "Slow Late-Crawled Role" not in provider.sent[0].text_body
-
-    # 10:20 a.m.: slow crawl finally finishes!
-    second_crawl = crawl_worker.process_one()
-    assert second_crawl is not None and second_crawl["company_id"] == "slowco"
-    assert second_crawl["status"] == "completed"
-
-    # Next day 10:00 a.m.: digest automatically carries slowco's late-discovered job without duplicating fastco!
-    scheduler.enqueue_scheduled_digests(digest_key="2026-12-08")
-    d2_task = notify_worker.process_one()
-    assert d2_task is not None and d2_task["status"] == "completed"
-    assert d2_task["delivery_status"] == "sent"
-    assert len(provider.sent) == 2
-    assert "Slow Late-Crawled Role" in provider.sent[1].text_body
-    assert "Fast Backend Role" not in provider.sent[1].text_body
-
-
-def test_duplicate_task_delivery_and_worker_restart_do_not_lose_jobs_or_resend_digests(
-    env_repos,
-) -> None:
-    job_repo, user_repo, sub_repo, queue_repo = env_repos
-    user_repo.upsert_user(user_id="usr_allan", email="allan@example.com")
-    sub_repo.upsert_company(
-        company_id="google", name="Google", career_url="https://boards.greenhouse.io/google"
-    )
-    sub_repo.subscribe(user_id="usr_allan", company_id="google", include_existing_jobs=True)
-
-    fetcher = RoutingFetcher(
-        {
-            "https://boards.greenhouse.io/google": [
-                DiscoveryResult(
-                    strategy_used="structured_api:greenhouse",
-                    candidates=[_gh_candidate("google", 701, "Staff Cloud Engineer")],
-                    is_complete=True,
-                )
-            ]
-        }
-    )
-    crawler = CrawlerService(repository=job_repo, fetcher=fetcher)
-    provider = MockEmailProvider()
-    notifier = NotificationService(
-        job_repo=job_repo,
-        user_repo=user_repo,
-        sub_repo=sub_repo,
-        email_provider=provider,
-        crawler_service=crawler,
-    )
-
-    t0 = datetime(2026, 12, 7, 14, 0, tzinfo=ZoneInfo("UTC"))
-    # Enqueue crawl task (duplicate enqueue with same task_key is a no-op)
-    c_new1, crawl_task = queue_repo.enqueue_crawl_task(
-        company_id="google",
-        schedule_date="2026-12-07",
-        payload={
-            "company_id": "google",
-            "company_name": ["Google"],
-            "website": "https://boards.greenhouse.io/google",
-            "target_job": [],
-        },
-        now=t0,
-    )
-    c_new2, _ = queue_repo.enqueue_crawl_task(
-        company_id="google",
-        schedule_date="2026-12-07",
-        payload={"company_id": "google", "website": "https://boards.greenhouse.io/google"},
-        now=t0,
-    )
-    assert c_new1 is True and c_new2 is False
-
-    # Worker 1 claims crawl task and CRASHES before completing (never acks)
-    claimed_by_dead_worker = queue_repo.claim_next_task(
-        "crawl", worker_id="dead-worker-1", lease_seconds=60, now=t0
-    )
-    assert claimed_by_dead_worker is not None and claimed_by_dead_worker["status"] == "processing"
-
-    # After lease expires (t0 + 61s), Worker 2 starts up, reclaims task, and persists job without losing it
-    t_after_lease = t0 + timedelta(seconds=61)
-    recovered_worker = CrawlWorker(
-        queue_repo=queue_repo,
-        crawler_service=crawler,
-        worker_id="restarted-worker-2",
-        lease_seconds=60,
-        base_backoff_seconds=0,
-    )
-    finished = recovered_worker.process_one(now=t_after_lease)
-    assert finished is not None and finished["status"] == "completed"
-    assert finished["attempts"] == 2
-    assert len(job_repo.list_jobs(company_id="google")) == 1
-
-    # Now enqueue notification task and deliver once
-    digest_id = make_digest_id("usr_allan", "2026-12-07")
-    queue_repo.enqueue_notification_task(
-        user_id="usr_allan",
-        digest_key="2026-12-07",
-        digest_id=digest_id,
-        payload={"user_id": "usr_allan", "digest_key": "2026-12-07"},
-        now=t_after_lease,
-    )
-    notify_worker = NotificationWorker(
-        queue_repo=queue_repo, notification_service=notifier, base_backoff_seconds=0
-    )
-    n1 = notify_worker.process_one(now=t_after_lease)
-    assert n1 is not None and n1["status"] == "completed" and n1["delivery_status"] == "sent"
-    assert len(provider.sent) == 1
-
-    # Simulate duplicate task delivery with a different task_key targeting the SAME digest_key
-    queue_repo.enqueue_notification_task(
-        user_id="usr_allan",
-        digest_key="2026-12-07",
-        digest_id=digest_id,
-        task_key="notify:usr_allan:2026-12-07:dup-delivery",
-        payload={"user_id": "usr_allan", "digest_key": "2026-12-07"},
-        now=t_after_lease,
-    )
-    n2 = notify_worker.process_one(now=t_after_lease)
-    assert n2 is not None and n2["status"] == "completed"
-    assert n2["delivery_status"] == "skipped_already_sent"
-    assert len(provider.sent) == 1  # Completed digest was NOT recreated or resent!
-
-
-def test_scheduler_http_api_health_and_queues(env_repos) -> None:
-    job_repo, user_repo, sub_repo, queue_repo = env_repos
+    dispatcher = InMemoryCloudTasksDispatcher()
     app = create_app(
         job_config=job_repo.config,
         user_config=user_repo.config,
         sub_config=sub_repo.config,
         queue_config=queue_repo.config,
-        email_provider=MockEmailProvider(),
+        cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token=TEST_TOKEN),
+        dispatcher=dispatcher,
+        crawler_service=CrawlerService(repository=job_repo, fetcher=fetcher),
+        email_provider=provider,
         start_background_loops=False,
     )
     client = TestClient(app)
 
-    res = client.get("/health")
-    assert res.status_code == 200
-    body = res.json()
-    assert body["service"] == "scheduler"
-    assert "crawl" in body["queues"] and "notification" in body["queues"]
+    # 1. Enqueue both crawls; only fastco finishes before 10 a.m. digest
+    client.post("/schedule/trigger-crawl", json={"schedule_date": "2026-12-07"})
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 200
 
-    dlq = client.get("/queues/dead-letter")
-    assert dlq.status_code == 200
-    assert dlq.json() == {"crawl_failed": [], "notification_failed": []}
+    # 2. 10 a.m. digest runs independently while slowco is still pending -> sends fastco now!
+    client.post("/schedule/trigger-digest", json={"digest_key": "2026-12-07"})
+    d1_res = _dispatch_next_cloud_task(client, dispatcher, "notification")
+    assert d1_res.status_code == 200 and d1_res.json()["delivery_status"] == "sent"
+    assert len(provider.sent) == 1
+    allan_user = user_repo.get_user("usr_allan")
+    assert allan_user is not None and isinstance(allan_user["last_notified_at"], int)
+    assert "Fast Backend Role" in provider.sent[0].text_body
+    assert "Slow Late-Crawled Role" not in provider.sent[0].text_body
+
+    # 3. Simulate duplicate Cloud Tasks delivery of the SAME digest after worker restart -> NEVER resends!
+    dup_delivery = client.post(
+        "/tasks/notification",
+        json={
+            "task_key": "notify:usr_allan:2026-12-07",
+            "user_id": "usr_allan",
+            "digest_key": "2026-12-07",
+        },
+        headers={"X-CloudTasks-Token": TEST_TOKEN, "X-CloudTasks-TaskRetryCount": "1"},
+    )
+    assert dup_delivery.status_code == 200
+    assert dup_delivery.json()["delivery_status"] == "skipped_already_sent"
+    assert len(provider.sent) == 1
+
+    # 4. Slow crawl finishes later -> next digest automatically delivers slowco without duplicating fastco!
+    assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 200
+    client.post("/schedule/trigger-digest", json={"digest_key": "2026-12-08"})
+    d2_res = _dispatch_next_cloud_task(client, dispatcher, "notification")
+    assert d2_res.status_code == 200 and d2_res.json()["delivery_status"] == "sent"
+    assert len(provider.sent) == 2
+    assert "Slow Late-Crawled Role" in provider.sent[1].text_body
+    assert "Fast Backend Role" not in provider.sent[1].text_body

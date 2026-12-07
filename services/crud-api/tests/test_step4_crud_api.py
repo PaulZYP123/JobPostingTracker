@@ -106,6 +106,9 @@ def test_users_crud_and_validation(test_env) -> None:
     user = res.json()
     assert user["id"] == "usr_diana"
     assert user["email"] == "diana@example.com"
+    assert isinstance(user["created_at"], int)
+    assert isinstance(user["updated_at"], int)
+    assert user["last_notified_at"] is None
 
     # Duplicate email prevented (409 Conflict)
     dup = client.post("/users", json={"email": "diana@example.com"})
@@ -186,6 +189,9 @@ def test_companies_and_subscriptions_crud_reference_validation_and_duplicate_pre
     assert sub_res.status_code == 201
     sub = sub_res.json()
     assert sub["target_jobs"] == ["Software Engineer"]
+    assert isinstance(sub["subscribed_at"], int)
+    assert isinstance(sub["updated_at"], int)
+    assert isinstance(comp.json()["created_at"], int)
 
     # Prevent duplicate subscription (409 Conflict)
     dup_sub = client.post(
@@ -297,7 +303,11 @@ def test_subscription_changes_via_crud_api_affect_subsequent_digests(test_env) -
     # Digest 1: only Backend matches
     d1 = notifier.send_digest_for_user(user_id="usr_eva", digest_key="2026-12-06")
     assert d1.status == "sent"
+    assert isinstance(d1.sent_at, int)
     assert [j.title for j in d1.jobs] == ["Backend Software Engineer"]
+    eva_after = client.get("/users/usr_eva").json()
+    assert isinstance(eva_after["last_notified_at"], int)
+    assert eva_after["last_notified_at"] == d1.sent_at
 
     # 2. Update subscription via CRUD API to also follow ML roles
     upd = client.patch(f"/subscriptions/{sub_id}", json={"target_jobs": ["Backend", "ML"]})

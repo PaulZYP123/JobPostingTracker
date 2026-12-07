@@ -164,11 +164,17 @@ def test_complete_manual_flow_and_no_duplicate_resends(repos, tmp_path: Path) ->
     assert by_user["usr_bob"].status == "sent"
     assert [j.title for j in by_user["usr_bob"].jobs] == ["Account Executive, AI Sales"]
 
-    # Persisted in User DB with exact included jobs
+    # Persisted in User DB with exact included jobs and Unix timestamps
     alice_digest = user_repo.get_digest("digest:usr_alice:2026-12-06")
     assert alice_digest is not None
     assert alice_digest["status"] == "sent"
+    assert isinstance(alice_digest["sent_at"], int)
     assert len(alice_digest["included_jobs"]) == 1
+
+    alice_row = user_repo.get_user("usr_alice")
+    assert alice_row is not None
+    assert isinstance(alice_row["last_notified_at"], int)
+    assert alice_row["last_notified_at"] == alice_digest["sent_at"]
 
     # 2. Re-sending the SAME completed digest_key MUST NOT resend!
     repeat_same_day = notifier.send_digest_for_user(user_id="usr_alice", digest_key="2026-12-06")

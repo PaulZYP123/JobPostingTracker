@@ -15,8 +15,8 @@ class DigestJobItem(BaseModel):
     title: str
     location: Optional[str] = None
     department: Optional[str] = None
-    posted_at: Optional[str] = None
-    first_seen_at: str
+    posted_at: Optional[int] = None
+    first_seen_at: int
     canonical_url: str
 
 
@@ -27,6 +27,7 @@ class DigestDeliveryResult(BaseModel):
     scheduled_for: str
     status: str  # sent | failed | ambiguous | skipped_already_sent | skipped_ambiguous | no_new_jobs
     job_count: int
+    sent_at: Optional[int] = None
     provider_name: Optional[str] = None
     provider_message_id: Optional[str] = None
     preview_path: Optional[str] = None

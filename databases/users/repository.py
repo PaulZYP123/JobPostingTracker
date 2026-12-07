@@ -1,16 +1,22 @@
-"""MySQL repository for JobPostingTracker's User database (V2 Steps 2-3)."""
+"""MySQL repository for JobPostingTracker's User database (Unix epoch timestamps)."""
 
 from __future__ import annotations
 
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
 import pymysql
 from pymysql.cursors import DictCursor
 
-from databases.jobs.repository import MySQLConfig, utc_now_iso
+from databases.jobs.repository import (
+    MySQLConfig,
+    migrate_timestamp_columns,
+    to_unix_timestamp,
+    utc_now_unix,
+)
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
@@ -61,6 +67,46 @@ class UserRepository:
             with conn.cursor() as cur:
                 for stmt in statements:
                     cur.execute(stmt)
+                self._migrate_columns(cur)
+
+    def _migrate_columns(self, cur: Any) -> None:
+        cur.execute(
+            """
+            SELECT COLUMN_NAME
+            FROM INFORMATION_SCHEMA.COLUMNS
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'
+            """
+        )
+        cols = {row["COLUMN_NAME"] for row in cur.fetchall()}
+        if "last_notified_at" not in cols:
+            cur.execute("ALTER TABLE users ADD COLUMN last_notified_at BIGINT NULL AFTER is_active")
+
+        migrate_timestamp_columns(
+            cur,
+            "users",
+            "id",
+            {"last_notified_at": True, "created_at": False, "updated_at": False},
+        )
+        migrate_timestamp_columns(
+            cur,
+            "notification_digests",
+            "id",
+            {"created_at": False, "sent_at": True},
+        )
+        # Backfill last_notified_at from any already-sent digests
+        cur.execute(
+            """
+            UPDATE users u
+            JOIN (
+                SELECT user_id, MAX(sent_at) AS max_sent
+                FROM notification_digests
+                WHERE status = 'sent' AND sent_at IS NOT NULL
+                GROUP BY user_id
+            ) d ON d.user_id = u.id
+            SET u.last_notified_at = d.max_sent
+            WHERE u.last_notified_at IS NULL
+            """
+        )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -84,7 +130,7 @@ class UserRepository:
         clean_email = email.strip().lower()
         if new_subscriber_policy not in ("only_new", "include_existing"):
             raise ValueError("new_subscriber_policy must be 'only_new' or 'include_existing'")
-        ts = utc_now_iso()
+        ts = utc_now_unix()
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -161,6 +207,31 @@ class UserRepository:
                 rows = cur.fetchall()
         return [self._deserialize_user(r) for r in rows]
 
+    def iter_active_users(self) -> Iterator[dict[str, Any]]:
+        """Yield active users in bounded pages ordered by primary key."""
+        page_size = 100
+        last_id: Optional[str] = None
+        while True:
+            cursor_filter = "AND id > %s" if last_id is not None else ""
+            params = (last_id, page_size) if last_id is not None else (page_size,)
+            with self._connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        f"""
+                        SELECT * FROM users
+                        WHERE is_active = 1 {cursor_filter}
+                        ORDER BY id ASC LIMIT %s
+                        """,
+                        params,
+                    )
+                    rows = cur.fetchall()
+
+            for row in rows:
+                yield self._deserialize_user(row)
+            if len(rows) < page_size:
+                return
+            last_id = rows[-1]["id"]
+
     def create_user(
         self,
         *,
@@ -176,7 +247,7 @@ class UserRepository:
         if new_subscriber_policy not in ("only_new", "include_existing"):
             raise ValueError("new_subscriber_policy must be 'only_new' or 'include_existing'")
         resolved_id = (user_id.strip() if user_id else None) or f"usr_{uuid.uuid4().hex[:12]}"
-        ts = utc_now_iso()
+        ts = utc_now_unix()
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -224,7 +295,7 @@ class UserRepository:
         is_active: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
         """Update an existing user; returns None if not found, DuplicateUserError if email collides."""
-        ts = utc_now_iso()
+        ts = utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM users WHERE id = %s", (user_id,))
@@ -309,14 +380,10 @@ class UserRepository:
         user_id: str,
         scheduled_for: str,
         job_refs: Sequence[tuple[str, str]],
-        created_at: Optional[str] = None,
+        created_at: Optional[int | str | datetime] = None,
     ) -> tuple[bool, dict[str, Any]]:
-        """Persist a pending digest and its included jobs before sending.
-
-        Returns (created_new, digest_record). If digest_id already exists, returns the existing
-        digest and its originally persisted job_refs without mutating them.
-        """
-        ts = created_at or utc_now_iso()
+        """Persist a pending digest and its included jobs before sending."""
+        ts = to_unix_timestamp(created_at) if created_at is not None else utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM notification_digests WHERE id = %s", (digest_id,))
@@ -359,9 +426,9 @@ class UserRepository:
         *,
         digest_id: str,
         provider_message_id: Optional[str] = None,
-        sent_at: Optional[str] = None,
+        sent_at: Optional[int | str | datetime] = None,
     ) -> dict[str, Any]:
-        ts = sent_at or utc_now_iso()
+        ts = to_unix_timestamp(sent_at) if sent_at is not None else utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -377,6 +444,15 @@ class UserRepository:
                 )
                 cur.execute("SELECT * FROM notification_digests WHERE id = %s", (digest_id,))
                 row = cur.fetchone()
+                if row is not None:
+                    cur.execute(
+                        """
+                        UPDATE users
+                        SET last_notified_at = %s, updated_at = %s
+                        WHERE id = %s
+                        """,
+                        (ts, ts, row["user_id"]),
+                    )
                 return self._attach_digest_jobs(cur, row)
 
     def mark_digest_failed(

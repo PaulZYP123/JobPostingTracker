@@ -1,10 +1,11 @@
-"""MySQL repository for JobPostingTracker's Subscription database (V2 Step 2)."""
+"""MySQL repository for JobPostingTracker's Subscription database (Unix epoch timestamps)."""
 
 from __future__ import annotations
 
 import json
 import uuid
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
@@ -13,9 +14,11 @@ from pymysql.cursors import DictCursor
 
 from databases.jobs.repository import (
     MySQLConfig,
+    migrate_timestamp_columns,
     normalize_string_list,
     serialize_string_list,
-    utc_now_iso,
+    to_unix_timestamp,
+    utc_now_unix,
 )
 
 
@@ -71,6 +74,12 @@ class SubscriptionRepository:
             with conn.cursor() as cur:
                 for stmt in statements:
                     cur.execute(stmt)
+                migrate_timestamp_columns(
+                    cur, "companies", "id", {"created_at": False, "updated_at": False}
+                )
+                migrate_timestamp_columns(
+                    cur, "subscriptions", "id", {"subscribed_at": False, "updated_at": False}
+                )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -90,7 +99,7 @@ class SubscriptionRepository:
         clean_id = company_id.strip().lower()
         clean_name = name.strip()
         clean_url = career_url.strip()
-        ts = utc_now_iso()
+        ts = utc_now_unix()
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -137,7 +146,7 @@ class SubscriptionRepository:
         clean_id = company_id.strip().lower()
         clean_name = name.strip()
         clean_url = career_url.strip()
-        ts = utc_now_iso()
+        ts = utc_now_unix()
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -165,7 +174,7 @@ class SubscriptionRepository:
         is_active: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
         clean_id = company_id.strip().lower()
-        ts = utc_now_iso()
+        ts = utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM companies WHERE id = %s", (clean_id,))
@@ -207,11 +216,11 @@ class SubscriptionRepository:
         company_id: str,
         target_jobs: Optional[str | Sequence[str]] = None,
         include_existing_jobs: bool = False,
-        subscribed_at: Optional[str] = None,
+        subscribed_at: Optional[int | str | datetime] = None,
     ) -> dict[str, Any]:
         """Strictly create a user-to-company subscription; raises DuplicateSubscriptionError if duplicate."""
         clean_company_id = company_id.strip().lower()
-        ts = subscribed_at or utc_now_iso()
+        ts = to_unix_timestamp(subscribed_at) if subscribed_at is not None else utc_now_unix()
         target_jobs_json = serialize_string_list(target_jobs)
         include_flag = 1 if include_existing_jobs else 0
 
@@ -308,7 +317,7 @@ class SubscriptionRepository:
         include_existing_jobs: Optional[bool] = None,
         is_active: Optional[bool] = None,
     ) -> Optional[dict[str, Any]]:
-        ts = utc_now_iso()
+        ts = utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT * FROM subscriptions WHERE id = %s", (subscription_id,))
@@ -373,11 +382,11 @@ class SubscriptionRepository:
         company_id: str,
         target_jobs: Optional[str | Sequence[str]] = None,
         include_existing_jobs: bool = False,
-        subscribed_at: Optional[str] = None,
+        subscribed_at: Optional[int | str | datetime] = None,
     ) -> dict[str, Any]:
         """Create or update an explicit user-to-company subscription using stable IDs."""
         clean_company_id = company_id.strip().lower()
-        ts = subscribed_at or utc_now_iso()
+        ts = to_unix_timestamp(subscribed_at) if subscribed_at is not None else utc_now_unix()
         target_jobs_json = serialize_string_list(target_jobs)
         include_flag = 1 if include_existing_jobs else 0
 
@@ -420,7 +429,7 @@ class SubscriptionRepository:
         return self._deserialize_subscription(row)
 
     def unsubscribe(self, *, user_id: str, company_id: str) -> bool:
-        ts = utc_now_iso()
+        ts = utc_now_unix()
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(

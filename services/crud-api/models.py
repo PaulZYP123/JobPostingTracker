@@ -98,8 +98,9 @@ class UserOut(BaseModel):
     digest_hour: int
     new_subscriber_policy: str
     is_active: bool
-    created_at: str
-    updated_at: str
+    last_notified_at: Optional[int] = None
+    created_at: int
+    updated_at: int
 
 
 # --- Companies ---
@@ -177,8 +178,8 @@ class CompanyOut(BaseModel):
     name: str
     career_url: str
     is_active: bool
-    created_at: str
-    updated_at: str
+    created_at: int
+    updated_at: int
 
 
 # --- Subscriptions ---
@@ -230,5 +231,5 @@ class SubscriptionOut(BaseModel):
     target_jobs: list[str] = Field(default_factory=list)
     include_existing_jobs: bool
     is_active: bool
-    subscribed_at: str
-    updated_at: str
+    subscribed_at: int
+    updated_at: int

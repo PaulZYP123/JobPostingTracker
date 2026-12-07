@@ -136,7 +136,10 @@ def test_repeated_crawl_dedupes_updates_changed_and_skips_unchanged(repo: JobRep
     assert j1_before is not None and j2_before is not None
     assert j1_before["company_name"] == ["Acme Corp"]
     assert j1_before["target_job"] == ["Backend Engineer", "ML Engineer"]
-    assert j1_before["posted_at"] == "2026-11-20T09:00:00Z"
+    # All timestamps are integer Unix epoch seconds (2026-11-20T09:00:00Z == 1795165200)
+    assert isinstance(j1_before["posted_at"], int)
+    assert isinstance(j1_before["first_seen_at"], int)
+    assert j1_before["posted_at"] == 1795165200
     assert j1_before["first_seen_at"] != j1_before["posted_at"]
 
     time.sleep(1.1)
