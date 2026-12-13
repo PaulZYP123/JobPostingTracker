@@ -1,6 +1,6 @@
 # Teammate A prompt - for reference
 
-Use these examples with the [V5 To Do list](ToDo.md) and [V5 architecture](architecture.md). The numbering follows Teammate A's task list. Coordinate Redis message contracts, company search, and discovery screens with Teammate B, who owns the frontend and API Gateway.
+Use these examples with the [V5 To Do list](ToDo.md) and [V5 architecture](architecture.md). The numbering follows Teammate A's task list. Coordinate Redis message contracts, company search, and discovery screens with Teammate B, who owns the frontend and Google Cloud API Gateway configuration.
 
 ## 1. Send digests from the business email
 
@@ -18,13 +18,13 @@ Use these examples with the [V5 To Do list](ToDo.md) and [V5 architecture](archi
 
 **Example prompt**
 
-> Inventory the existing FastAPI routes and migrate their behavior to Django REST Framework. Cover users, companies, subscriptions, health, and the crawl-plan endpoint. Preserve the paths, response fields, validation, status codes, and pagination that existing clients rely on. Reuse the existing business logic where practical. Agree with Teammate B on how Redis request and response messages map to the service operations, including request IDs and error responses.
+> Inventory the existing FastAPI routes and migrate their behavior to Django REST Framework. Cover users, companies, subscriptions, health, and the crawl-plan endpoint. Preserve the paths, response fields, validation, status codes, and pagination that existing clients rely on. Reuse the existing business logic where practical. Agree with Teammate B on the OpenAPI paths and HTTPS backend address. Add the Django HTTP adapter. Verify the gateway service account's ID token on those routes and retain user session, CSRF, and permission checks.
 
 **Example checking steps**
 
 - Run equivalent requests against both implementations with the same fixture data. Compare responses for create, read, update, delete, validation failures, and missing records.
 - Confirm existing clients can still use the routes they depend on, including any supported aliases.
-- Start the application through the documented Django entry point and run a CRUD and crawl-plan smoke test.
+- Start the application through the documented Django entry point and run a CRUD and crawl-plan smoke test. Verify configured routes through Google Cloud API Gateway and confirm that direct requests without valid gateway credentials are rejected on the protected backend entry point.
 
 ## 3. Migrate the database to PostgreSQL on Google Cloud SQL
 
@@ -42,7 +42,7 @@ Use these examples with the [V5 To Do list](ToDo.md) and [V5 architecture](archi
 
 **Example prompt**
 
-> Configure backend consumers for the Redis request stream and publish correlated results on the response stream. Agree with Teammate B on the request ID, message format, and acknowledgment and retry behavior. Make repeat delivery safe for writes. Configure Cloud Tasks dispatch rates, concurrency, and retries for crawl and digest workers. Document the staging settings.
+> Have the Django adapter publish queued operations to the Redis request stream with a request ID. Have backend consumers publish correlated results to the response stream. Return the matching result over HTTP. Set the adapter's wait timeout below the gateway deadline and coordinate errors and retries with Teammate B. Make repeat delivery safe for writes. Configure Cloud Tasks dispatch rates, concurrency, and retries for crawl and digest workers. Document the staging settings.
 
 **Example checking steps**
 

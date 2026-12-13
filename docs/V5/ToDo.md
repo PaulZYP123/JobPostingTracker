@@ -18,8 +18,8 @@
 ## Teammate B
 
 1. Front-end. Add company search with the 200 ms retry, result selection, and manual and automatic discovery with confirmation.
-2. Implement API Gateway. Accept HTTP POST requests and correlate backend results over separate Redis request and response streams.
-3. Authentication / Authorization
+2. Configure and deploy Google Cloud API Gateway. Publish the OpenAPI routes, route HTTPS requests to the Django adapter, and verify backend authentication.
+3. Authentication / Authorization. Preserve same-origin sessions and CSRF through the frontend API proxy. Coordinate trusted gateway access and backend permissions with Teammate A.
 4. Database indexing
 
 ## Left for next round
@@ -38,8 +38,9 @@ The tables show what the prototype already supports and what remains for the [V5
 | --- | --- | --- |
 | CRUD API | FastAPI endpoints manage users, companies, and subscriptions. | Migrate the endpoints to Django REST Framework. Add case-insensitive company search, align user and career-site operations with the V5 data model, and enforce user and developer permissions. |
 | Frontend and access control | The API is accessible through curl and FastAPI's interactive docs. | Build the React company search and selection flows, including Add New and confirmation. Add Google sign-in, session authentication, and authorization for users and staff. |
-| API Gateway | Planned. | Route HTTP POST requests through separate Redis request and response streams. Return the correlated backend result to the client. |
-| Scheduler and queues | The Python scheduler queues crawl and digest tasks through Cloud Tasks, with daily and hourly modes. | Use Redis Streams for gateway traffic. Use Cloud Tasks for even-hour crawls and odd-hour digests. Tune worker concurrency and retries. |
+| API Gateway | Planned. | Deploy Google Cloud API Gateway and configure OpenAPI routes to the authenticated Django HTTPS backend. |
+| Django HTTP adapter | Planned. | Verify the gateway's identity, then bridge queued operations to Redis and return the matching worker result. |
+| Scheduler and queues | The Python scheduler queues crawl and digest tasks through Cloud Tasks, with daily and hourly modes. | Use Redis Streams between the Django adapter and backend workers. Use Cloud Tasks for even-hour crawls and odd-hour digests. Tune worker concurrency and retries. |
 | Company discovery | Planned. | Start discovery from Add New. Verify a manual URL or use Agent A to propose one for Agent B to verify. Ask the user to confirm before reusing or creating a career-site record and saving the selection. |
 | Crawling | Fetches known career sites through supported ATS adapters and page parsers, and saves structured jobs. | Queue sites from the Career Site database. Add Workday support, skip reprocessing known URLs, and reconcile inactive postings after a complete crawl. |
 | Emailing | Builds digests from subscriptions and job keywords, supports Resend and SMTP, and records successful delivery. | Configure and verify the business sender. Match active jobs by company, title, and location. Use the last notification time as the cutoff, include all matches on the first send, and update the timestamp after successful delivery. Fix the digest query's 500-listing cutoff before index tuning. |

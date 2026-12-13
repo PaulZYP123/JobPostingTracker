@@ -16,7 +16,7 @@ The prototype uses one e2-micro Compute Engine VM for FastAPI, the database, the
 
 ## Production launch
 
-Launch includes the React frontend, API Gateway, Django, workers, cron, and Redis on one VM. The gateway uses separate Redis Streams for requests and responses. PostgreSQL runs on one single-zone Cloud SQL instance. Launch includes user-initiated Company Discovery, provider-specific crawlers including Workday, and odd-hour digests from a verified domain. The VM estimate assumes Redis fits on that VM. Size the gateway and Redis in staging using peak search traffic, queue depth, and response times.
+Launch uses managed Google Cloud API Gateway. The React frontend, Django with its HTTP adapter, workers, cron, and Redis share one Compute Engine VM. The Django adapter uses Redis request and response streams. PostgreSQL runs on one single-zone Cloud SQL instance. Launch includes user-initiated Company Discovery, provider-specific crawlers including Workday, and odd-hour digests from a verified domain. The VM estimate assumes Redis fits on that VM. Measure API calls, peak search traffic, queue depth, and response times in staging.
 
 | Workload per month | Pilot | Small launch | Growth |
 | --- | ---: | ---: | ---: |
@@ -27,14 +27,17 @@ Launch includes the React frontend, API Gateway, Django, workers, cron, and Redi
 | Digest tasks at 12 runs per active user per day | 3,600 | 72,000 | 180,000 |
 | Baseline Cloud Tasks operations for crawls and digests | 151,200 | 432,000 | 720,000 |
 
-Crawls start on even hours. Digest tasks start on odd hours, and emails are sent only when jobs match. The monthly model uses 12 slots per day for each workflow. Discovery starts when a user selects Add New. Cloud Tasks estimates cover scheduled crawls and digests, with one create and one delivery per task and payloads within a 32 KB billing unit. Gateway traffic uses Redis Streams and is included in the shared VM assumption. Retries, larger payloads, other API calls, and workloads sharing the billing account affect the free allowance. [Cloud Tasks pricing](https://cloud.google.com/tasks/pricing)
+Crawls start on even hours. Digest tasks start on odd hours, and emails are sent only when jobs match. The monthly model uses 12 slots per day for each workflow. Discovery starts when a user selects Add New. Cloud Tasks estimates cover scheduled crawls and digests, with one create and one delivery per task and payloads within a 32 KB billing unit. Retries, larger payloads, other Cloud Tasks calls, and workloads sharing the billing account affect the free allowance. [Cloud Tasks pricing](https://cloud.google.com/tasks/pricing)
+
+The launch scenarios assume total Google Cloud API Gateway calls across the billing account stay within the first 2 million per month. Additional calls and applicable data transfer can add charges. [API Gateway pricing](https://cloud.google.com/api-gateway/pricing)
 
 | Monthly cost | Pilot | Small launch | Growth |
 | --- | ---: | ---: | ---: |
-| Frontend, API Gateway, Django, Redis, scheduler, and workers on Compute Engine. [VM pricing](https://cloud.google.com/products/compute/pricing/general-purpose) | e2-small · $12.23 | e2-small · $12.23 | e2-medium · $24.46 |
+| Frontend, Django with its HTTP adapter, Redis, scheduler, and workers on Compute Engine. [VM pricing](https://cloud.google.com/products/compute/pricing/general-purpose) | e2-small · $12.23 | e2-small · $12.23 | e2-medium · $24.46 |
 | Cloud SQL compute. [Cloud SQL pricing](https://cloud.google.com/sql/pricing) | db-f1-micro · $7.67 | db-g1-small · $25.55 | 1 vCPU and 3.75 GiB · $49.31 |
 | Cloud SQL SSD and backup storage at $0.17 and $0.08 per GiB-month, respectively. [Cloud SQL pricing](https://cloud.google.com/sql/pricing) | 10 GiB SSD + 5 GiB backups · $2.10 | 10 GiB SSD + 5 GiB backups · $2.10 | 20 GiB SSD + 10 GiB backups · $4.20 |
 | VM disk, public IPv4, and domain. Includes a $15/year domain allowance and 10 GiB of standard disk, or 20 GiB at growth. [Disk](https://cloud.google.com/compute/disks-image-pricing) · [IPv4](https://cloud.google.com/vpc/network-pricing) | $5.30 | $5.30 | $5.70 |
+| Google Cloud API Gateway within the assumed call allowance. [API Gateway pricing](https://cloud.google.com/api-gateway/pricing) | $0.00 | $0.00 | $0.00 |
 | Cloud Tasks for scheduled crawls and digests. [Queue pricing](https://cloud.google.com/tasks/pricing) | $0.00 | $0.00 | $0.00 |
 | Resend base plan. Free supports 100/day and 3,000/month. Pro includes 50,000/month. [Resend pricing](https://resend.com/pricing) | Free · $0.00 | Pro · $20.00 | Pro · $20.00 |
 | Company discovery model calls. [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing#gemini-2.5-flash-lite) | $0.10 | $0.38 | $0.72 |
