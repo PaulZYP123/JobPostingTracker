@@ -1,4 +1,4 @@
-"""MySQL repository for JobPostingTracker's Job database (Unix epoch timestamps)."""
+"""Database repository for JobPostingTracker's Job database (PostgreSQL & MySQL, Unix timestamps)."""
 
 from __future__ import annotations
 
@@ -9,17 +9,20 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
-import pymysql
-from pymysql.cursors import DictCursor
-
+from databases.db import (
+    DatabaseConfig,
+    execute_schema_file,
+    open_db_connection,
+)
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+POSTGRES_SCHEMA_PATH = Path(__file__).with_name("schema.postgres.sql")
 MAX_UNIQUE_KEY_LEN = 512
+MySQLConfig = DatabaseConfig
 
 
 def utc_now_unix() -> int:
@@ -168,59 +171,24 @@ def serialize_string_list(value: Optional[str | Sequence[str]]) -> str:
     return json.dumps(normalize_string_list(value), ensure_ascii=False)
 
 
-@dataclass(frozen=True)
-class MySQLConfig:
-    """Connection settings for MySQL databases."""
-
-    host: str = "127.0.0.1"
-    port: int = 3306
-    user: str = "jobalerts"
-    password: str = ""
-    database: str = "jobalerts_jobs"
-
-    @classmethod
-    def from_env(
-        cls,
-        *,
-        database_env_var: str = "MYSQL_DATABASE",
-        default_database: str = "jobalerts_jobs",
-        database_override: Optional[str] = None,
-    ) -> "MySQLConfig":
-        return cls(
-            host=os.getenv("MYSQL_HOST", "127.0.0.1"),
-            port=int(os.getenv("MYSQL_PORT", "3306")),
-            user=os.getenv("MYSQL_USER", "jobalerts"),
-            password=os.getenv("MYSQL_PASSWORD", ""),
-            database=database_override or os.getenv(database_env_var, default_database),
-        )
-
-
 class JobRepository:
-    """MySQL persistence layer for jobs, raw page snapshots, and crawl runs."""
+    """PostgreSQL / MySQL persistence layer for jobs, raw page snapshots, and crawl runs."""
 
-    def __init__(self, config: Optional[MySQLConfig] = None) -> None:
-        self.config = config or MySQLConfig.from_env()
+    def __init__(self, config: Optional[DatabaseConfig] = None) -> None:
+        self.config = config or DatabaseConfig.from_env(
+            database_env_var="MYSQL_DATABASE",
+            postgres_database_env_var="POSTGRES_JOBS_DATABASE",
+            default_database="jobalerts_jobs",
+        )
         self._local = threading.local()
         self._init_schema()
 
-    def _open_connection(self) -> pymysql.connections.Connection:
-        return pymysql.connect(
-            host=self.config.host,
-            port=self.config.port,
-            user=self.config.user,
-            password=self.config.password,
-            database=self.config.database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=False,
-            connect_timeout=15,
-            read_timeout=30,
-            write_timeout=30,
-        )
+    def _open_connection(self) -> Any:
+        return open_db_connection(self.config)
 
     @contextmanager
-    def session(self) -> Iterator[pymysql.connections.Connection]:
-        """Reuse a single MySQL connection and transaction across a batch of operations."""
+    def session(self) -> Iterator[Any]:
+        """Reuse a single DB connection and transaction across a batch of operations."""
         existing = getattr(self._local, "conn", None)
         if existing is not None:
             yield existing
@@ -239,7 +207,7 @@ class JobRepository:
             conn.close()
 
     @contextmanager
-    def _connect(self) -> Iterator[pymysql.connections.Connection]:
+    def _connect(self) -> Iterator[Any]:
         existing = getattr(self._local, "conn", None)
         if existing is not None:
             yield existing
@@ -256,13 +224,12 @@ class JobRepository:
             conn.close()
 
     def _init_schema(self) -> None:
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        statements = [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
+        schema_file = POSTGRES_SCHEMA_PATH if self.config.is_postgres else SCHEMA_PATH
         with self._connect() as conn:
             with conn.cursor() as cur:
-                for stmt in statements:
-                    cur.execute(stmt)
-                self._migrate_columns(cur)
+                execute_schema_file(cur, schema_file)
+                if not self.config.is_postgres:
+                    self._migrate_columns(cur)
 
     def _migrate_columns(self, cur: Any) -> None:
         """Ensure list columns and Unix BIGINT timestamps on existing tables."""
@@ -453,7 +420,7 @@ class JobRepository:
                             SET company_name = %s,
                                 target_job = %s,
                                 last_seen_at = %s,
-                                is_active = 1,
+                                is_active = TRUE,
                                 last_crawl_run_id = %s
                             WHERE company_id = %s AND unique_key = %s
                             """,
@@ -472,7 +439,7 @@ class JobRepository:
                     """
                     UPDATE jobs
                     SET last_seen_at = %s,
-                        is_active = 1,
+                        is_active = TRUE,
                         last_crawl_run_id = %s
                     WHERE company_id = %s AND unique_key = %s
                     """,
@@ -501,8 +468,29 @@ class JobRepository:
         company_name_json = serialize_string_list(company_name)
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
+                if self.config.is_postgres:
+                    sql = """
+                    INSERT INTO raw_snapshots (
+                        company_id, company_name, unique_key, source_job_id,
+                        canonical_url, content_type, content_hash, raw_content,
+                        fetched_at, extraction_status, extraction_method,
+                        extraction_error, last_crawl_run_id
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (company_id, unique_key) DO UPDATE SET
+                        company_name = EXCLUDED.company_name,
+                        source_job_id = COALESCE(EXCLUDED.source_job_id, raw_snapshots.source_job_id),
+                        canonical_url = EXCLUDED.canonical_url,
+                        content_type = EXCLUDED.content_type,
+                        content_hash = EXCLUDED.content_hash,
+                        raw_content = EXCLUDED.raw_content,
+                        fetched_at = EXCLUDED.fetched_at,
+                        extraction_status = EXCLUDED.extraction_status,
+                        extraction_method = EXCLUDED.extraction_method,
+                        extraction_error = EXCLUDED.extraction_error,
+                        last_crawl_run_id = COALESCE(EXCLUDED.last_crawl_run_id, raw_snapshots.last_crawl_run_id)
                     """
+                else:
+                    sql = """
                     INSERT INTO raw_snapshots (
                         company_id, company_name, unique_key, source_job_id,
                         canonical_url, content_type, content_hash, raw_content,
@@ -521,7 +509,9 @@ class JobRepository:
                         extraction_method = VALUES(extraction_method),
                         extraction_error = VALUES(extraction_error),
                         last_crawl_run_id = COALESCE(VALUES(last_crawl_run_id), last_crawl_run_id)
-                    """,
+                    """
+                cur.execute(
+                    sql,
                     (
                         company_id,
                         company_name_json,
@@ -612,7 +602,7 @@ class JobRepository:
                             content_hash, extraction_method, is_active, posted_at,
                             first_seen_at, last_seen_at, content_updated_at,
                             last_crawl_run_id
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s, %s, %s, %s)
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s, %s, %s, %s)
                         """,
                         (
                             company_id,
@@ -676,7 +666,7 @@ class JobRepository:
                                 details_json = %s,
                                 content_hash = %s,
                                 extraction_method = %s,
-                                is_active = 1,
+                                is_active = TRUE,
                                 posted_at = %s,
                                 last_seen_at = %s,
                                 content_updated_at = %s,
@@ -711,7 +701,7 @@ class JobRepository:
                             UPDATE jobs
                             SET company_name = %s,
                                 target_job = %s,
-                                is_active = 1,
+                                is_active = TRUE,
                                 last_seen_at = %s,
                                 last_crawl_run_id = COALESCE(%s, last_crawl_run_id)
                             WHERE company_id = %s AND unique_key = %s
@@ -746,9 +736,9 @@ class JobRepository:
                     cur.execute(
                         """
                         UPDATE jobs
-                        SET is_active = 0,
+                        SET is_active = FALSE,
                             last_crawl_run_id = %s
-                        WHERE company_id = %s AND is_active = 1
+                        WHERE company_id = %s AND is_active = TRUE
                         """,
                         (crawl_run_id, company_id),
                     )
@@ -759,10 +749,10 @@ class JobRepository:
                 cur.execute(
                     f"""
                     UPDATE jobs
-                    SET is_active = 0,
+                    SET is_active = FALSE,
                         last_crawl_run_id = %s
                     WHERE company_id = %s
-                      AND is_active = 1
+                      AND is_active = TRUE
                       AND unique_key NOT IN ({placeholders})
                     """,
                     params,
@@ -784,7 +774,7 @@ class JobRepository:
             clauses.append("company_id = %s")
             params.append(company_id)
         if active_only:
-            clauses.append("is_active = 1")
+            clauses.append("is_active = TRUE")
         if discovered_after is not None:
             after_unix = to_unix_timestamp(discovered_after)
             if after_unix is not None:

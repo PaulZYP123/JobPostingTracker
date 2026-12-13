@@ -399,6 +399,15 @@ def test_django_drf_aliases_filtering_and_pagination_limits(test_env) -> None:
     assert comp_upd.json()["career_url"] == "https://jobs.acme.com/openings"
     assert client.get("/api/v1/companies/missing").status_code == 404
 
+    # Case-insensitive company search (?q= and ?search=)
+    search_res = client.get("/api/v1/companies?q=ACME")
+    assert search_res.status_code == 200
+    assert [c["id"] for c in search_res.json()] == ["acme"]
+    search_res2 = client.get("/api/v1/companies?search=corp")
+    assert search_res2.status_code == 200
+    assert [c["id"] for c in search_res2.json()] == ["acme"]
+    assert client.get("/api/v1/companies?q=doesnotexist").json() == []
+
     # Subscriptions with target_job alias, filtering, limit, and /api/v1/crawl-plan
     sub1 = client.post(
         "/api/v1/subscriptions",

@@ -1,4 +1,4 @@
-"""MySQL repository for JobPostingTracker's User database (Unix epoch timestamps)."""
+"""Database repository for JobPostingTracker's User database (PostgreSQL & MySQL, Unix timestamps)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
-import pymysql
-from pymysql.cursors import DictCursor
-
+from databases.db import DatabaseConfig, db_connection, execute_schema_file
 from databases.jobs.repository import (
-    MySQLConfig,
     migrate_timestamp_columns,
     to_unix_timestamp,
     utc_now_unix,
@@ -20,6 +17,7 @@ from databases.jobs.repository import (
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+POSTGRES_SCHEMA_PATH = Path(__file__).with_name("schema.postgres.sql")
 
 
 class DuplicateUserError(ValueError):
@@ -27,47 +25,28 @@ class DuplicateUserError(ValueError):
 
 
 class UserRepository:
-    """MySQL persistence layer for users and digest delivery tracking."""
+    """PostgreSQL / MySQL persistence layer for users and digest delivery tracking."""
 
-    def __init__(self, config: Optional[MySQLConfig] = None) -> None:
-        self.config = config or MySQLConfig.from_env(
+    def __init__(self, config: Optional[DatabaseConfig] = None) -> None:
+        self.config = config or DatabaseConfig.from_env(
             database_env_var="MYSQL_USERS_DATABASE",
+            postgres_database_env_var="POSTGRES_USERS_DATABASE",
             default_database="jobalerts_users",
         )
         self._init_schema()
 
     @contextmanager
-    def _connect(self) -> Iterator[pymysql.connections.Connection]:
-        conn = pymysql.connect(
-            host=self.config.host,
-            port=self.config.port,
-            user=self.config.user,
-            password=self.config.password,
-            database=self.config.database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=False,
-            connect_timeout=15,
-            read_timeout=30,
-            write_timeout=30,
-        )
-        try:
+    def _connect(self) -> Iterator[Any]:
+        with db_connection(self.config) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _init_schema(self) -> None:
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        statements = [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
+        schema_file = POSTGRES_SCHEMA_PATH if self.config.is_postgres else SCHEMA_PATH
         with self._connect() as conn:
             with conn.cursor() as cur:
-                for stmt in statements:
-                    cur.execute(stmt)
-                self._migrate_columns(cur)
+                execute_schema_file(cur, schema_file)
+                if not self.config.is_postgres:
+                    self._migrate_columns(cur)
 
     def _migrate_columns(self, cur: Any) -> None:
         cur.execute(
@@ -143,7 +122,7 @@ class UserRepository:
                         INSERT INTO users (
                             id, email, display_name, timezone, digest_hour,
                             new_subscriber_policy, is_active, created_at, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, %s, 1, %s, %s)
+                        ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                         """,
                         (
                             resolved_id,
@@ -165,7 +144,7 @@ class UserRepository:
                             timezone = %s,
                             digest_hour = %s,
                             new_subscriber_policy = %s,
-                            is_active = 1,
+                            is_active = TRUE,
                             updated_at = %s
                         WHERE id = %s
                         """,
@@ -197,7 +176,7 @@ class UserRepository:
         return self._deserialize_user(row) if row else None
 
     def list_users(self, *, active_only: bool = True, limit: int = 100) -> list[dict[str, Any]]:
-        where_sql = "WHERE is_active = 1" if active_only else ""
+        where_sql = "WHERE is_active = TRUE" if active_only else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -219,7 +198,7 @@ class UserRepository:
                     cur.execute(
                         f"""
                         SELECT * FROM users
-                        WHERE is_active = 1 {cursor_filter}
+                        WHERE is_active = TRUE {cursor_filter}
                         ORDER BY id ASC LIMIT %s
                         """,
                         params,
@@ -266,7 +245,7 @@ class UserRepository:
                     INSERT INTO users (
                         id, email, display_name, timezone, digest_hour,
                         new_subscriber_policy, is_active, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, 1, %s, %s)
+                    ) VALUES (%s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                     """,
                     (
                         resolved_id,
@@ -338,7 +317,7 @@ class UserRepository:
                         timezone if timezone is not None else existing["timezone"],
                         digest_hour if digest_hour is not None else existing["digest_hour"],
                         new_policy,
-                        (1 if is_active else 0) if is_active is not None else existing["is_active"],
+                        bool(is_active) if is_active is not None else bool(existing["is_active"]),
                         ts,
                         user_id,
                     ),
@@ -400,14 +379,25 @@ class UserRepository:
                     (digest_id, user_id, scheduled_for, ts),
                 )
                 for company_id, job_unique_key in job_refs:
-                    cur.execute(
-                        """
-                        INSERT IGNORE INTO notification_digest_jobs (
-                            digest_id, company_id, job_unique_key
-                        ) VALUES (%s, %s, %s)
-                        """,
-                        (digest_id, company_id, job_unique_key),
-                    )
+                    if self.config.is_postgres:
+                        cur.execute(
+                            """
+                            INSERT INTO notification_digest_jobs (
+                                digest_id, company_id, job_unique_key
+                            ) VALUES (%s, %s, %s)
+                            ON CONFLICT (digest_id, company_id, job_unique_key) DO NOTHING
+                            """,
+                            (digest_id, company_id, job_unique_key),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            INSERT IGNORE INTO notification_digest_jobs (
+                                digest_id, company_id, job_unique_key
+                            ) VALUES (%s, %s, %s)
+                            """,
+                            (digest_id, company_id, job_unique_key),
+                        )
                 cur.execute("SELECT * FROM notification_digests WHERE id = %s", (digest_id,))
                 row = cur.fetchone()
                 return True, self._attach_digest_jobs(cur, row)

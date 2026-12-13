@@ -1,4 +1,4 @@
-"""MySQL repository for JobPostingTracker's Subscription database (Unix epoch timestamps)."""
+"""Database repository for JobPostingTracker's Subscription database (PostgreSQL & MySQL, Unix timestamps)."""
 
 from __future__ import annotations
 
@@ -9,11 +9,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Optional, Sequence
 
-import pymysql
-from pymysql.cursors import DictCursor
-
+from databases.db import DatabaseConfig, db_connection, execute_schema_file
 from databases.jobs.repository import (
-    MySQLConfig,
     migrate_timestamp_columns,
     normalize_string_list,
     serialize_string_list,
@@ -23,6 +20,7 @@ from databases.jobs.repository import (
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+POSTGRES_SCHEMA_PATH = Path(__file__).with_name("schema.postgres.sql")
 
 
 class DuplicateCompanyError(ValueError):
@@ -34,52 +32,33 @@ class DuplicateSubscriptionError(ValueError):
 
 
 class SubscriptionRepository:
-    """MySQL persistence layer for company sources and user-to-company subscriptions."""
+    """PostgreSQL / MySQL persistence layer for company sources and user-to-company subscriptions."""
 
-    def __init__(self, config: Optional[MySQLConfig] = None) -> None:
-        self.config = config or MySQLConfig.from_env(
+    def __init__(self, config: Optional[DatabaseConfig] = None) -> None:
+        self.config = config or DatabaseConfig.from_env(
             database_env_var="MYSQL_SUBSCRIPTIONS_DATABASE",
+            postgres_database_env_var="POSTGRES_SUBSCRIPTIONS_DATABASE",
             default_database="jobalerts_subscriptions",
         )
         self._init_schema()
 
     @contextmanager
-    def _connect(self) -> Iterator[pymysql.connections.Connection]:
-        conn = pymysql.connect(
-            host=self.config.host,
-            port=self.config.port,
-            user=self.config.user,
-            password=self.config.password,
-            database=self.config.database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=False,
-            connect_timeout=15,
-            read_timeout=30,
-            write_timeout=30,
-        )
-        try:
+    def _connect(self) -> Iterator[Any]:
+        with db_connection(self.config) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _init_schema(self) -> None:
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        statements = [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
+        schema_file = POSTGRES_SCHEMA_PATH if self.config.is_postgres else SCHEMA_PATH
         with self._connect() as conn:
             with conn.cursor() as cur:
-                for stmt in statements:
-                    cur.execute(stmt)
-                migrate_timestamp_columns(
-                    cur, "companies", "id", {"created_at": False, "updated_at": False}
-                )
-                migrate_timestamp_columns(
-                    cur, "subscriptions", "id", {"subscribed_at": False, "updated_at": False}
-                )
+                execute_schema_file(cur, schema_file)
+                if not self.config.is_postgres:
+                    migrate_timestamp_columns(
+                        cur, "companies", "id", {"created_at": False, "updated_at": False}
+                    )
+                    migrate_timestamp_columns(
+                        cur, "subscriptions", "id", {"subscribed_at": False, "updated_at": False}
+                    )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -103,19 +82,29 @@ class SubscriptionRepository:
 
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
-                    """
+                if self.config.is_postgres:
+                    sql = """
                     INSERT INTO companies (
                         id, name, career_url, is_active, created_at, updated_at
-                    ) VALUES (%s, %s, %s, 1, %s, %s)
+                    ) VALUES (%s, %s, %s, TRUE, %s, %s)
+                    ON CONFLICT (id) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        career_url = EXCLUDED.career_url,
+                        is_active = TRUE,
+                        updated_at = EXCLUDED.updated_at
+                    """
+                else:
+                    sql = """
+                    INSERT INTO companies (
+                        id, name, career_url, is_active, created_at, updated_at
+                    ) VALUES (%s, %s, %s, TRUE, %s, %s)
                     ON DUPLICATE KEY UPDATE
                         name = VALUES(name),
                         career_url = VALUES(career_url),
-                        is_active = 1,
+                        is_active = TRUE,
                         updated_at = VALUES(updated_at)
-                    """,
-                    (clean_id, clean_name, clean_url, ts, ts),
-                )
+                    """
+                cur.execute(sql, (clean_id, clean_name, clean_url, ts, ts))
                 cur.execute("SELECT * FROM companies WHERE id = %s", (clean_id,))
                 row = cur.fetchone()
         return self._deserialize_company(row)
@@ -128,10 +117,43 @@ class SubscriptionRepository:
         return self._deserialize_company(row) if row else None
 
     def list_companies(self, *, active_only: bool = True) -> list[dict[str, Any]]:
-        where_sql = "WHERE is_active = 1" if active_only else ""
+        where_sql = "WHERE is_active = TRUE" if active_only else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(f"SELECT * FROM companies {where_sql} ORDER BY id ASC")
+                rows = cur.fetchall()
+        return [self._deserialize_company(r) for r in rows]
+
+    def search_companies(
+        self,
+        query: str,
+        *,
+        active_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Case-insensitive company search (uses PostgreSQL ILIKE or MySQL LOWER LIKE)."""
+        cleaned = query.strip()
+        if not cleaned:
+            return self.list_companies(active_only=active_only)[:limit]
+        pattern = f"%{cleaned}%"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if self.config.is_postgres:
+            clauses.append("(name ILIKE %s OR id ILIKE %s)")
+            params.extend([pattern, pattern])
+        else:
+            clauses.append("(LOWER(name) LIKE LOWER(%s) OR LOWER(id) LIKE LOWER(%s))")
+            params.extend([pattern, pattern])
+        if active_only:
+            clauses.append("is_active = TRUE")
+        where_sql = f"WHERE {' AND '.join(clauses)}"
+        params.append(limit)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT * FROM companies {where_sql} ORDER BY id ASC LIMIT %s",
+                    params,
+                )
                 rows = cur.fetchall()
         return [self._deserialize_company(r) for r in rows]
 
@@ -157,7 +179,7 @@ class SubscriptionRepository:
                     """
                     INSERT INTO companies (
                         id, name, career_url, is_active, created_at, updated_at
-                    ) VALUES (%s, %s, %s, 1, %s, %s)
+                    ) VALUES (%s, %s, %s, TRUE, %s, %s)
                     """,
                     (clean_id, clean_name, clean_url, ts, ts),
                 )
@@ -193,7 +215,7 @@ class SubscriptionRepository:
                     (
                         name.strip() if name is not None else existing["name"],
                         career_url.strip() if career_url is not None else existing["career_url"],
-                        (1 if is_active else 0) if is_active is not None else existing["is_active"],
+                        bool(is_active) if is_active is not None else bool(existing["is_active"]),
                         ts,
                         clean_id,
                     ),
@@ -222,7 +244,7 @@ class SubscriptionRepository:
         clean_company_id = company_id.strip().lower()
         ts = to_unix_timestamp(subscribed_at) if subscribed_at is not None else utc_now_unix()
         target_jobs_json = serialize_string_list(target_jobs)
-        include_flag = 1 if include_existing_jobs else 0
+        include_flag = bool(include_existing_jobs)
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -241,7 +263,7 @@ class SubscriptionRepository:
                     INSERT INTO subscriptions (
                         id, user_id, company_id, target_jobs,
                         include_existing_jobs, is_active, subscribed_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, 1, %s, %s)
+                    ) VALUES (%s, %s, %s, %s, %s, TRUE, %s, %s)
                     """,
                     (sub_id, user_id, clean_company_id, target_jobs_json, include_flag, ts, ts),
                 )
@@ -289,7 +311,7 @@ class SubscriptionRepository:
             clauses.append("s.company_id = %s")
             params.append(company_id.strip().lower())
         if active_only:
-            clauses.append("s.is_active = 1 AND c.is_active = 1")
+            clauses.append("s.is_active = TRUE AND c.is_active = TRUE")
         where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
 
@@ -331,14 +353,14 @@ class SubscriptionRepository:
                     else existing["target_jobs"]
                 )
                 new_include = (
-                    (1 if include_existing_jobs else 0)
+                    bool(include_existing_jobs)
                     if include_existing_jobs is not None
-                    else existing["include_existing_jobs"]
+                    else bool(existing["include_existing_jobs"])
                 )
                 new_active = (
-                    (1 if is_active else 0)
+                    bool(is_active)
                     if is_active is not None
-                    else existing["is_active"]
+                    else bool(existing["is_active"])
                 )
                 cur.execute(
                     """
@@ -388,7 +410,7 @@ class SubscriptionRepository:
         clean_company_id = company_id.strip().lower()
         ts = to_unix_timestamp(subscribed_at) if subscribed_at is not None else utc_now_unix()
         target_jobs_json = serialize_string_list(target_jobs)
-        include_flag = 1 if include_existing_jobs else 0
+        include_flag = bool(include_existing_jobs)
 
         with self._connect() as conn:
             with conn.cursor() as cur:
@@ -404,7 +426,7 @@ class SubscriptionRepository:
                         INSERT INTO subscriptions (
                             id, user_id, company_id, target_jobs,
                             include_existing_jobs, is_active, subscribed_at, updated_at
-                        ) VALUES (%s, %s, %s, %s, %s, 1, %s, %s)
+                        ) VALUES (%s, %s, %s, %s, %s, TRUE, %s, %s)
                         """,
                         (sub_id, user_id, clean_company_id, target_jobs_json, include_flag, ts, ts),
                     )
@@ -418,7 +440,7 @@ class SubscriptionRepository:
                         UPDATE subscriptions
                         SET target_jobs = %s,
                             include_existing_jobs = %s,
-                            is_active = 1,
+                            is_active = TRUE,
                             updated_at = %s
                         WHERE id = %s
                         """,
@@ -435,8 +457,8 @@ class SubscriptionRepository:
                 cur.execute(
                     """
                     UPDATE subscriptions
-                    SET is_active = 0, updated_at = %s
-                    WHERE user_id = %s AND company_id = %s AND is_active = 1
+                    SET is_active = FALSE, updated_at = %s
+                    WHERE user_id = %s AND company_id = %s AND is_active = TRUE
                     """,
                     (ts, user_id, company_id.strip().lower()),
                 )
@@ -445,7 +467,7 @@ class SubscriptionRepository:
     def list_subscribers_for_company(
         self, company_id: str, *, active_only: bool = True
     ) -> list[dict[str, Any]]:
-        active_clause = "AND is_active = 1" if active_only else ""
+        active_clause = "AND is_active = TRUE" if active_only else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -462,7 +484,7 @@ class SubscriptionRepository:
     def list_subscriptions_for_user(
         self, user_id: str, *, active_only: bool = True
     ) -> list[dict[str, Any]]:
-        active_clause = "AND s.is_active = 1 AND c.is_active = 1" if active_only else ""
+        active_clause = "AND s.is_active = TRUE AND c.is_active = TRUE" if active_only else ""
         with self._connect() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -491,7 +513,7 @@ class SubscriptionRepository:
                         COUNT(DISTINCT s.user_id) AS subscriber_count
                     FROM companies c
                     JOIN subscriptions s ON s.company_id = c.id
-                    WHERE c.is_active = 1 AND s.is_active = 1
+                    WHERE c.is_active = TRUE AND s.is_active = TRUE
                     GROUP BY c.id, c.name, c.career_url
                     ORDER BY c.id ASC
                     """
@@ -503,7 +525,7 @@ class SubscriptionRepository:
                     cur.execute(
                         """
                         SELECT target_jobs FROM subscriptions
-                        WHERE company_id = %s AND is_active = 1
+                        WHERE company_id = %s AND is_active = TRUE
                         """,
                         (crow["company_id"],),
                     )

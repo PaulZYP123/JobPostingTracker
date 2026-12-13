@@ -92,6 +92,7 @@ class HealthView(RepoAPIView):
             {
                 "status": "ok",
                 "service": "crud-api",
+                "database_engine": self.user_repo.config.engine,
                 "databases": {
                     "users": self.user_repo.config.database,
                     "subscriptions": self.sub_repo.config.database,
@@ -216,7 +217,18 @@ class CompanyListCreateView(RepoAPIView):
         active_only, err = _parse_bool_query(request, "active_only", default=False)
         if err is not None:
             return err
-        rows = self.sub_repo.list_companies(active_only=active_only)
+        search_q = (
+            request.query_params.get("q") or request.query_params.get("search") or ""
+        ).strip()
+        if search_q:
+            limit, err = _parse_int_query(request, "limit", default=50, ge=1, le=500)
+            if err is not None:
+                return err
+            rows = self.sub_repo.search_companies(
+                search_q, active_only=active_only, limit=limit
+            )
+        else:
+            rows = self.sub_repo.list_companies(active_only=active_only)
         return Response(CompanyOutSerializer(rows, many=True).data)
 
 

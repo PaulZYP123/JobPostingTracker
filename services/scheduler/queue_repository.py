@@ -1,4 +1,4 @@
-"""MySQL queue audit & trigger repository using Unix epoch timestamps (V2 Step 5)."""
+"""Database queue audit & trigger repository (PostgreSQL & MySQL, Unix timestamps)."""
 
 from __future__ import annotations
 
@@ -8,11 +8,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterator, Literal, Optional
 
-import pymysql
-from pymysql.cursors import DictCursor
-
+from databases.db import DatabaseConfig, db_connection, execute_schema_file
 from databases.jobs.repository import (
-    MySQLConfig,
     migrate_timestamp_columns,
     to_unix_timestamp,
     utc_now_unix,
@@ -20,6 +17,7 @@ from databases.jobs.repository import (
 
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
+POSTGRES_SCHEMA_PATH = Path(__file__).with_name("schema.postgres.sql")
 QueueName = Literal["crawl", "notification"]
 
 
@@ -31,62 +29,43 @@ def _resolve_unix(now: Optional[int | datetime] = None) -> int:
 
 
 class QueueRepository:
-    """Tracks schedule triggers and Cloud Tasks execution/dead-letter audit records in MySQL."""
+    """Tracks schedule triggers and Cloud Tasks execution/dead-letter audit records."""
 
-    def __init__(self, config: Optional[MySQLConfig] = None) -> None:
-        self.config = config or MySQLConfig.from_env(
+    def __init__(self, config: Optional[DatabaseConfig] = None) -> None:
+        self.config = config or DatabaseConfig.from_env(
             database_env_var="MYSQL_QUEUES_DATABASE",
+            postgres_database_env_var="POSTGRES_QUEUES_DATABASE",
             default_database="jobalerts_queues",
         )
         self._init_schema()
 
     @contextmanager
-    def _connect(self) -> Iterator[pymysql.connections.Connection]:
-        conn = pymysql.connect(
-            host=self.config.host,
-            port=self.config.port,
-            user=self.config.user,
-            password=self.config.password,
-            database=self.config.database,
-            charset="utf8mb4",
-            cursorclass=DictCursor,
-            autocommit=False,
-            connect_timeout=15,
-            read_timeout=30,
-            write_timeout=30,
-        )
-        try:
+    def _connect(self) -> Iterator[Any]:
+        with db_connection(self.config) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _init_schema(self) -> None:
-        schema_sql = SCHEMA_PATH.read_text(encoding="utf-8")
-        statements = [stmt.strip() for stmt in schema_sql.split(";") if stmt.strip()]
+        schema_file = POSTGRES_SCHEMA_PATH if self.config.is_postgres else SCHEMA_PATH
         with self._connect() as conn:
             with conn.cursor() as cur:
-                for stmt in statements:
-                    cur.execute(stmt)
-                for tbl in ("crawl_tasks", "notification_tasks"):
+                execute_schema_file(cur, schema_file)
+                if not self.config.is_postgres:
+                    for tbl in ("crawl_tasks", "notification_tasks"):
+                        migrate_timestamp_columns(
+                            cur,
+                            tbl,
+                            "id",
+                            {
+                                "available_at": False,
+                                "lease_until": True,
+                                "created_at": False,
+                                "updated_at": False,
+                                "completed_at": True,
+                            },
+                        )
                     migrate_timestamp_columns(
-                        cur,
-                        tbl,
-                        "id",
-                        {
-                            "available_at": False,
-                            "lease_until": True,
-                            "created_at": False,
-                            "updated_at": False,
-                            "completed_at": True,
-                        },
+                        cur, "schedule_triggers", "trigger_key", {"triggered_at": False}
                     )
-                migrate_timestamp_columns(
-                    cur, "schedule_triggers", "trigger_key", {"triggered_at": False}
-                )
 
     def reset_tables(self) -> None:
         """Delete all rows (intended for isolated test databases)."""
@@ -120,13 +99,23 @@ class QueueRepository:
         ts = _resolve_unix(now)
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
+                if self.config.is_postgres:
+                    sql = """
+                    INSERT INTO schedule_triggers (
+                        trigger_key, trigger_type, schedule_date, timezone,
+                        enqueued_count, triggered_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (trigger_key) DO NOTHING
                     """
+                else:
+                    sql = """
                     INSERT IGNORE INTO schedule_triggers (
                         trigger_key, trigger_type, schedule_date, timezone,
                         enqueued_count, triggered_at
                     ) VALUES (%s, %s, %s, %s, %s, %s)
-                    """,
+                    """
+                cur.execute(
+                    sql,
                     (trigger_key, trigger_type, schedule_date, timezone_name, enqueued_count, ts),
                 )
                 return cur.rowcount > 0
@@ -158,14 +147,25 @@ class QueueRepository:
 
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
+                if self.config.is_postgres:
+                    sql = """
+                    INSERT INTO crawl_tasks (
+                        task_key, company_id, schedule_date, payload_json,
+                        status, attempts, max_attempts, available_at,
+                        created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, 'pending', 0, %s, %s, %s, %s)
+                    ON CONFLICT (task_key) DO NOTHING
                     """
+                else:
+                    sql = """
                     INSERT IGNORE INTO crawl_tasks (
                         task_key, company_id, schedule_date, payload_json,
                         status, attempts, max_attempts, available_at,
                         created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, 'pending', 0, %s, %s, %s, %s)
-                    """,
+                    """
+                cur.execute(
+                    sql,
                     (
                         resolved_key,
                         company_id,
@@ -199,14 +199,25 @@ class QueueRepository:
 
         with self._connect() as conn:
             with conn.cursor() as cur:
-                cur.execute(
+                if self.config.is_postgres:
+                    sql = """
+                    INSERT INTO notification_tasks (
+                        task_key, user_id, digest_key, digest_id, payload_json,
+                        status, attempts, max_attempts, available_at,
+                        created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, 'pending', 0, %s, %s, %s, %s)
+                    ON CONFLICT (task_key) DO NOTHING
                     """
+                else:
+                    sql = """
                     INSERT IGNORE INTO notification_tasks (
                         task_key, user_id, digest_key, digest_id, payload_json,
                         status, attempts, max_attempts, available_at,
                         created_at, updated_at
                     ) VALUES (%s, %s, %s, %s, %s, 'pending', 0, %s, %s, %s, %s)
-                    """,
+                    """
+                cur.execute(
+                    sql,
                     (
                         resolved_key,
                         user_id,

@@ -1,6 +1,7 @@
 """Job database package."""
 
 from .repository import (
+    DatabaseConfig,
     JobRepository,
     MySQLConfig,
     migrate_timestamp_columns,
@@ -11,6 +12,7 @@ from .repository import (
 )
 
 __all__ = [
+    "DatabaseConfig",
     "JobRepository",
     "MySQLConfig",
     "migrate_timestamp_columns",

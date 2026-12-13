@@ -81,7 +81,9 @@ def create_app(mysql_config: Optional[MySQLConfig] = None) -> FastAPI:
         return {
             "status": "ok",
             "service": "crawler",
-            "database_engine": "mysql",
+            "database_engine": config.engine,
+            "db_host": config.host,
+            "database": config.database,
             "mysql_host": config.host,
             "mysql_database": config.database,
         }

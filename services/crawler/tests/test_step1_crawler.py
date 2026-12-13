@@ -241,7 +241,7 @@ def test_http_api_health_and_jobs_endpoints(
     assert res.status_code == 200
     body = res.json()
     assert body["status"] == "ok"
-    assert body["database_engine"] == "mysql"
+    assert body["database_engine"] == mysql_test_config.engine
 
     res = client.get("/jobs")
     assert res.status_code == 200
