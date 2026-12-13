@@ -1,13 +1,63 @@
-"""Root Django URLConf for the CRUD API service (used by manage.py and wsgi.py)."""
+"""Root Django URLConf for the CRUD API & V5 Gateway Adapter (used by manage.py and wsgi.py)."""
 
 from __future__ import annotations
+
+import atexit
+import os
 
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 
+from gateway_auth import GoogleOIDCTokenVerifier
+from gateway_views import build_stream_operation_handler
+from redis_streams import (
+    AdapterStreamWorker,
+    InMemoryStreamTransport,
+    RedisStreamBridge,
+    RedisStreamTransport,
+    StreamTransport,
+)
 from routing import build_urlpatterns
+
+
+def _build_default_stream_transport() -> StreamTransport:
+    redis_url = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+    if redis_url.startswith("memory://"):
+        return InMemoryStreamTransport()
+    try:
+        transport = RedisStreamTransport(redis_url=redis_url)
+        transport.ping()
+        return transport
+    except Exception as exc:
+        print(
+            f"[crud-api] Warning: Redis unreachable ({exc}); falling back to InMemoryStreamTransport",
+            flush=True,
+        )
+        return InMemoryStreamTransport()
 
 
 user_repo = UserRepository()
 sub_repo = SubscriptionRepository()
-urlpatterns = build_urlpatterns(user_repo, sub_repo)
+stream_transport = _build_default_stream_transport()
+stream_handler = build_stream_operation_handler(
+    user_repo=user_repo,
+    sub_repo=sub_repo,
+    stream_backend_name=stream_transport.backend_name,
+)
+stream_worker = AdapterStreamWorker(
+    transport=stream_transport,
+    handler=stream_handler,
+    max_workers=int(os.getenv("ADAPTER_WORKER_THREADS", "4")),
+)
+stream_worker.start()
+atexit.register(stream_worker.stop)
+
+stream_bridge = RedisStreamBridge(transport=stream_transport)
+token_verifier = GoogleOIDCTokenVerifier()
+
+urlpatterns = build_urlpatterns(
+    user_repo,
+    sub_repo,
+    token_verifier=token_verifier,
+    stream_bridge=stream_bridge,
+)
