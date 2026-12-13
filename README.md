@@ -4,19 +4,21 @@ JobPostingTracker is a group project that tracks job postings on company career 
 
 The current prototype uses FastAPI to manage users, companies, and subscriptions. It crawls known career sites and sends digests based on user preferences.
 
-## V4 launch plan
+## V5 launch plan
 
-- **API and database** — Migrate the API to Django REST Framework and the application database to Google Cloud SQL. Align user preferences and career-site records with the V4 data model.
-- **Frontend and access** — Build a React frontend with Google sign-in, Django sessions, and permissions for subscribers and staff.
-- **Company discovery** — Queue discovery when a new company is added. Verify its career-site URL or flag the company for human review after four failed attempts.
-- **Crawling and scheduling** — Add Workday support, configure Cloud Tasks for the expected workload, and crawl on the hour except at 9 a.m.
-- **Email digests** — Send daily at 9 a.m. from a verified business address and match active jobs by company, title, and location. Fix the 500-listing cutoff before tuning database indexes.
+- **API and database** — Migrate to Django REST Framework and PostgreSQL on Google Cloud SQL. Normalize company names, locations, and URLs wherever they are stored or compared.
+- **API Gateway** — Use Google Cloud API Gateway with OpenAPI to route HTTPS requests to Django. Django uses separate Redis Streams to send queued requests to workers and receive their responses.
+- **Frontend and access** — Build a React frontend with case-insensitive company search, Google sign-in, Django sessions, and permissions for users and staff.
+- **Company Discovery** — Let users enter a careers URL or request an automatic suggestion. Verify the site and ask the user to confirm the company before saving the selection.
+- **Crawling** — Add Workday support and queue crawls through Cloud Tasks on even hours. Mark missing listings inactive after a complete crawl.
+- **Email digests** — Check for new active jobs on odd hours. Send from a verified business address when jobs match the user's companies, titles, and locations. Fix the 500-listing cutoff before tuning database indexes.
 
-The next round covers the non-outsourcing crawler for sites that require custom scripts, workflow optimization, and database sharding.
+The next round covers custom crawler scripts, workflow optimization, and database sharding.
 
-## V4 documentation
+## V5 documentation
 
-- [Architecture](docs/V4/architecture.md) — Workflow diagrams, services, database model, and planned tech stack.
-- [To Do](docs/V4/ToDo.md) — Teammate assignments, implementation status, and next-round work.
-- [Budget](docs/V4/Budget.md) — Prototype, production launch, and next-round cost estimates.
-- [Teammate A prompt reference](docs/V4/Teammate%20A%20prompt%20-%20for%20reference.md) — Example prompts and verification steps for each assigned task.
+- [Architecture](docs/V5/architecture.md) — Workflow diagrams, services, data model, and planned tech stack.
+- [To Do](docs/V5/ToDo.md) — Teammate assignments, prototype status, and next-round work.
+- [Budget](docs/V5/Budget.md) — Prototype, launch, and next-round cost estimates.
+- [Issues](docs/V5/Issues.md) — Open design questions.
+- [Teammate A prompt reference](docs/V5/Teammate%20A%20prompt%20-%20for%20reference.md) — Example prompts and verification steps.
