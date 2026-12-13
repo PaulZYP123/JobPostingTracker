@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -58,6 +59,7 @@ class CrawlTaskPayload(BaseModel):
     target_job: list[str] = Field(default_factory=list)
     schedule_date: Optional[str] = None
     max_jobs: Optional[int] = None
+    simulate_transient_failures: int = Field(default=0, ge=0, le=3)
 
 
 class NotificationTaskPayload(BaseModel):
@@ -143,14 +145,28 @@ def create_app(
     app.state.notification_service = notification_service
 
     def _verify_task_token(token: Optional[str]) -> None:
-        expected = ct_cfg.auth_token
+        expected = (ct_cfg.auth_token or "").strip()
+        allow_insecure = (
+            os.getenv("CLOUD_TASKS_ALLOW_INSECURE_LOCAL", "false").strip().lower()
+            in ("1", "true", "yes")
+        )
         if not expected:
-            return
+            if allow_insecure:
+                return
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="CLOUD_TASKS_AUTH_TOKEN is not configured; unauthorized task rejected",
+            )
         if not token or not hmac.compare_digest(token, expected):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or missing X-CloudTasks-Token header",
             )
+
+    def _compute_queue_delay(existing_audit: Optional[dict[str, Any]]) -> Optional[int]:
+        if not existing_audit or not existing_audit.get("created_at"):
+            return None
+        return max(0, int(time.time()) - int(existing_audit["created_at"]))
 
     def _audit_update(
         queue: QueueName,
@@ -249,15 +265,72 @@ def create_app(
         payload: CrawlTaskPayload,
         x_cloudtasks_token: Optional[str] = Header(default=None, alias="X-CloudTasks-Token"),
         x_cloudtasks_taskretrycount: int = Header(default=0, alias="X-CloudTasks-TaskRetryCount"),
+        x_cloudtasks_taskexecutioncount: Optional[int] = Header(
+            default=None, alias="X-CloudTasks-TaskExecutionCount"
+        ),
         x_cloudtasks_taskname: Optional[str] = Header(default=None, alias="X-CloudTasks-TaskName"),
+        x_cloudtasks_queuename: Optional[str] = Header(default=None, alias="X-CloudTasks-QueueName"),
     ) -> dict[str, Any]:
         """HTTP target invoked by GCP Cloud Tasks jobalerts-crawl-queue."""
         _verify_task_token(x_cloudtasks_token)
+        started_mono = time.monotonic()
+        existing_audit = queue_repo.get_task_by_key("crawl", payload.task_key)
+        queue_delay_seconds = _compute_queue_delay(existing_audit)
+
         print(
-            f"=== CLOUD TASK RECEIVED [crawl] task_key={payload.task_key} "
-            f"cloud_task={x_cloudtasks_taskname} retry={x_cloudtasks_taskretrycount} ===",
+            f"=== CLOUD TASK RECEIVED [crawl] queue={x_cloudtasks_queuename or ct_cfg.crawl_queue} "
+            f"task_key={payload.task_key} cloud_task={x_cloudtasks_taskname} "
+            f"retry={x_cloudtasks_taskretrycount} exec={x_cloudtasks_taskexecutioncount} "
+            f"queue_delay_s={queue_delay_seconds} ===",
             flush=True,
         )
+
+        # Idempotent short-circuit if a prior delivery of this exact task_key already completed
+        if existing_audit and existing_audit.get("status") == "completed":
+            elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+            print(
+                f"=== CLOUD TASK SKIPPED [crawl] task_key={payload.task_key} "
+                f"already completed (crawl_run_id={existing_audit.get('crawl_run_id')}) ===",
+                flush=True,
+            )
+            return {
+                "status": "skipped_already_completed",
+                "deduplicated": True,
+                "task_key": payload.task_key,
+                "crawl_run_id": existing_audit.get("crawl_run_id"),
+                "crawl_status": existing_audit.get("crawl_status"),
+                "retry_count": x_cloudtasks_taskretrycount,
+                "queue_delay_seconds": queue_delay_seconds,
+                "execution_duration_ms": elapsed_ms,
+            }
+
+        # Staging-only opt-in fault injection for live Cloud Tasks retry verification
+        allow_fault_injection = (
+            os.getenv("CLOUD_TASKS_ALLOW_FAULT_INJECTION", "false").strip().lower()
+            in ("1", "true", "yes")
+        )
+        if (
+            allow_fault_injection
+            and payload.simulate_transient_failures > 0
+            and x_cloudtasks_taskretrycount < payload.simulate_transient_failures
+        ):
+            msg = (
+                f"Simulated transient crawl failure "
+                f"(retry={x_cloudtasks_taskretrycount}, "
+                f"configured_failures={payload.simulate_transient_failures})"
+            )
+            _audit_update(
+                "crawl",
+                payload.task_key,
+                status_value="pending",
+                retry_count=x_cloudtasks_taskretrycount,
+                error_message=msg,
+                crawl_status="failed",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=msg,
+            )
 
         result = resolved_crawler.crawl_company(
             CrawlRequest(
@@ -268,6 +341,7 @@ def create_app(
                 max_jobs=payload.max_jobs,
             )
         )
+        elapsed_ms = int((time.monotonic() - started_mono) * 1000)
 
         if result.status == "failed":
             final_attempt = (x_cloudtasks_taskretrycount + 1) >= cfg.max_attempts
@@ -294,13 +368,23 @@ def create_app(
             crawl_run_id=result.crawl_run_id,
             crawl_status=result.status,
         )
+        print(
+            f"=== CLOUD TASK COMPLETED [crawl] task_key={payload.task_key} "
+            f"retry={x_cloudtasks_taskretrycount} discovered={result.discovered_count} "
+            f"created={result.created_count} duration_ms={elapsed_ms} ===",
+            flush=True,
+        )
         return {
             "status": "completed",
+            "deduplicated": False,
             "task_key": payload.task_key,
             "crawl_run_id": result.crawl_run_id,
             "crawl_status": result.status,
             "discovered_count": result.discovered_count,
             "created_count": result.created_count,
+            "retry_count": x_cloudtasks_taskretrycount,
+            "queue_delay_seconds": queue_delay_seconds,
+            "execution_duration_ms": elapsed_ms,
         }
 
     @app.post("/tasks/notification")
@@ -308,13 +392,22 @@ def create_app(
         payload: NotificationTaskPayload,
         x_cloudtasks_token: Optional[str] = Header(default=None, alias="X-CloudTasks-Token"),
         x_cloudtasks_taskretrycount: int = Header(default=0, alias="X-CloudTasks-TaskRetryCount"),
+        x_cloudtasks_taskexecutioncount: Optional[int] = Header(
+            default=None, alias="X-CloudTasks-TaskExecutionCount"
+        ),
         x_cloudtasks_taskname: Optional[str] = Header(default=None, alias="X-CloudTasks-TaskName"),
+        x_cloudtasks_queuename: Optional[str] = Header(default=None, alias="X-CloudTasks-QueueName"),
     ) -> Any:
         """HTTP target invoked by GCP Cloud Tasks jobalerts-notification-queue."""
         _verify_task_token(x_cloudtasks_token)
+        started_mono = time.monotonic()
+        existing_audit = queue_repo.get_task_by_key("notification", payload.task_key)
+        queue_delay_seconds = _compute_queue_delay(existing_audit)
         print(
-            f"=== CLOUD TASK RECEIVED [notification] task_key={payload.task_key} "
-            f"cloud_task={x_cloudtasks_taskname} retry={x_cloudtasks_taskretrycount} ===",
+            f"=== CLOUD TASK RECEIVED [notification] queue={x_cloudtasks_queuename or ct_cfg.notification_queue} "
+            f"task_key={payload.task_key} cloud_task={x_cloudtasks_taskname} "
+            f"retry={x_cloudtasks_taskretrycount} exec={x_cloudtasks_taskexecutioncount} "
+            f"queue_delay_s={queue_delay_seconds} ===",
             flush=True,
         )
 
@@ -338,6 +431,8 @@ def create_app(
                 status_code=status.HTTP_202_ACCEPTED,
             )
 
+        elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+
         if result.status in ("sent", "skipped_already_sent", "no_new_jobs"):
             _audit_update(
                 "notification",
@@ -352,6 +447,9 @@ def create_app(
                 "digest_id": result.digest_id,
                 "delivery_status": result.status,
                 "job_count": result.job_count,
+                "retry_count": x_cloudtasks_taskretrycount,
+                "queue_delay_seconds": queue_delay_seconds,
+                "execution_duration_ms": elapsed_ms,
             }
 
         if result.status in ("ambiguous", "skipped_ambiguous"):

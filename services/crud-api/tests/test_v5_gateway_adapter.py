@@ -291,11 +291,161 @@ def test_adapter_wait_timeout_returns_504_before_gateway_deadline() -> None:
         stream_transport=redis_streams_mod.InMemoryStreamTransport(),
         start_stream_worker=False,
         wait_timeout_seconds=0.15,
+        gateway_deadline_seconds=30.0,
     )
     with httpx.Client(
         transport=httpx.WSGITransport(app=app), base_url="http://testserver"
     ) as client:
-        res = client.get("/gateway/api/v1/health", headers=_gw_headers())
+        res = client.get(
+            "/gateway/api/v1/health",
+            headers=_gw_headers(**{"X-Request-ID": "req_timeout_check"}),
+        )
         assert res.status_code == 504
-        assert "Timed out" in res.json()["detail"]
+        body = res.json()
+        assert "Timed out" in body["detail"]
+        assert body["error_code"] == "adapter_timeout"
+        assert body["retryable"] is True
+        assert body["request_id"] == "req_timeout_check"
+        assert res.headers.get("X-Request-ID") == "req_timeout_check"
+        assert res.headers.get("X-Retryable") == "true"
+        assert res.headers.get("Retry-After") == "2"
     app.close()
+
+    # Adapter wait timeout is strictly clamped below gateway deadline even if misconfigured
+    effective, deadline = redis_streams_mod.resolve_adapter_wait_timeout(
+        wait_timeout_seconds=45.0, gateway_deadline_seconds=30.0
+    )
+    assert effective < deadline
+    assert effective == 29.0
+
+
+def test_write_idempotency_conflict_concurrent_dedupe_and_broker_503(gateway_env) -> None:
+    client, app, _ = gateway_env
+    create_app, _, redis_streams_mod = _load_crud_modules()
+
+    # Health endpoint reports timeout budget strictly below gateway deadline
+    health = client.get("/gateway/api/v1/health", headers=_gw_headers())
+    assert health.status_code == 200
+    assert health.json()["adapter_wait_timeout_seconds"] < health.json()["gateway_deadline_seconds"]
+
+    # Concurrent duplicate writes with the same X-Idempotency-Key execute ONCE
+    def _post_user(req_id: str, delay_ms: int) -> httpx.Response:
+        with httpx.Client(
+            transport=httpx.WSGITransport(app=app), base_url="http://testserver"
+        ) as c:
+            return c.post(
+                f"/gateway/api/v1/users?_test_delay_ms={delay_ms}",
+                headers=_gw_headers(
+                    **{
+                        "X-Request-ID": req_id,
+                        "X-Idempotency-Key": "idem-concurrent-001",
+                    }
+                ),
+                json={"email": "concurrent@example.com", "display_name": "Concurrent"},
+            )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(_post_user, "req_conc_1", 250)
+        f2 = pool.submit(_post_user, "req_conc_2", 0)
+        r1 = f1.result(timeout=10)
+        r2 = f2.result(timeout=10)
+
+    assert r1.status_code == 201 and r2.status_code == 201
+    assert r1.json()["id"] == r2.json()["id"]
+    assert {r1.headers.get("X-Idempotent-Replay"), r2.headers.get("X-Idempotent-Replay")} == {
+        None,
+        "true",
+    }
+    assert len(app.state.user_repo.list_users(active_only=False)) == 1
+
+    # Reusing the same X-Idempotency-Key with a DIFFERENT payload returns 409 non-retryable conflict
+    conflict = client.post(
+        "/gateway/api/v1/users",
+        headers=_gw_headers(**{"X-Idempotency-Key": "idem-concurrent-001"}),
+        json={"email": "different@example.com", "display_name": "Different"},
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["error_code"] == "idempotency_conflict"
+    assert conflict.json()["retryable"] is False
+    assert conflict.headers.get("X-Retryable") == "false"
+
+    # Broker outage returns coordinated 503 with Retry-After and X-Retryable: true
+    class FailingTransport(redis_streams_mod.InMemoryStreamTransport):
+        def publish_request(self, req):
+            raise redis_streams_mod.AdapterStreamUnavailableError(
+                "Simulated Redis outage", request_id=req.request_id
+            )
+
+    outage_app = create_app(
+        user_config=app.state.user_repo.config,
+        sub_config=app.state.sub_repo.config,
+        token_verifier=FakeOIDCVerifier(),
+        stream_transport=FailingTransport(),
+        start_stream_worker=False,
+    )
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=outage_app), base_url="http://testserver"
+    ) as outage_client:
+        outage = outage_client.get(
+            "/gateway/api/v1/health",
+            headers=_gw_headers(**{"X-Request-ID": "req_outage_503"}),
+        )
+        assert outage.status_code == 503
+        assert outage.json()["error_code"] == "stream_broker_unavailable"
+        assert outage.json()["retryable"] is True
+        assert outage.headers.get("X-Request-ID") == "req_outage_503"
+        assert outage.headers.get("X-Retryable") == "true"
+        assert outage.headers.get("Retry-After") == "2"
+    outage_app.close()
+
+
+def test_xautoclaim_recovers_stalled_pending_write_at_most_once() -> None:
+    _, _, redis_streams_mod = _load_crud_modules()
+    transport = redis_streams_mod.InMemoryStreamTransport()
+    exec_count = 0
+
+    def _handler(req):
+        nonlocal exec_count
+        exec_count += 1
+        return 201, {"created": True, "request_id": req.request_id, "count": exec_count}
+
+    # Enqueue a write without X-Idempotency-Key and simulate consumer crash before XACK
+    cursor = transport.snapshot_response_cursor()
+    req = redis_streams_mod.StreamOperationRequest(
+        request_id="req_crash_recovery_1",
+        operation="users_create",
+        method="POST",
+        path="/gateway/api/v1/users",
+        path_params={},
+        query_params={},
+        body={"email": "recover@example.com"},
+        actor={"authenticated": False},
+        idempotency_key=None,
+    )
+    entry_id = transport.publish_request(req)
+    crashed_batch = transport.read_worker_batch(consumer_name="dead-worker", block_ms=10)
+    assert len(crashed_batch) == 1 and crashed_batch[0][0] == entry_id
+    # Dead worker never calls ack_request -> entry remains pending!
+
+    # Healthy worker starts with min_idle_ms=0 so XAUTOCLAIM immediately reclaims the stalled entry
+    worker = redis_streams_mod.AdapterStreamWorker(
+        transport=transport,
+        handler=_handler,
+        max_workers=2,
+        consumer_name="healthy-worker",
+        claim_min_idle_ms=0,
+        claim_interval_seconds=0.05,
+    )
+    worker.start()
+    try:
+        resp = transport.wait_for_response(
+            "req_crash_recovery_1", cursor=cursor, timeout_seconds=3.0
+        )
+        assert resp.status_code == 201
+        assert resp.body["count"] == 1
+
+        # Simulate a second redelivery of the exact same request_id -> replayed, handler NOT re-run
+        worker._process_one(entry_id, req)
+        assert exec_count == 1
+    finally:
+        worker.stop()

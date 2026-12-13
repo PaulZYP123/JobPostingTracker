@@ -410,3 +410,108 @@ def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) ->
     assert len(provider.sent) == 2
     assert "Slow Late-Crawled Role" in provider.sent[1].text_body
     assert "Fast Backend Role" not in provider.sent[1].text_body
+
+
+def test_cloud_tasks_auth_rejection_forced_crawl_retry_and_duplicate_skip(env_repos) -> None:
+    job_repo, user_repo, sub_repo, queue_repo = env_repos
+    sub_repo.upsert_company(
+        company_id="retryco", name="RetryCo", career_url="https://boards.greenhouse.io/retryco"
+    )
+    user_repo.upsert_user(user_id="usr_r1", email="r1@example.com")
+    sub_repo.subscribe(user_id="usr_r1", company_id="retryco", include_existing_jobs=True)
+
+    discover_calls = 0
+
+    class CountingRetryFetcher:
+        def discover(self, website: str, max_jobs: int | None = None) -> DiscoveryResult:
+            nonlocal discover_calls
+            discover_calls += 1
+            if discover_calls == 1:
+                raise RuntimeError("Transient 503 upstream error on attempt 0")
+            return DiscoveryResult(
+                strategy_used="structured_api:greenhouse",
+                candidates=[_gh_candidate("retryco", 701, "Distributed Systems Engineer")],
+                is_complete=True,
+            )
+
+    ct_cfg = CloudTasksConfig(
+        project_id="test",
+        auth_token=TEST_TOKEN,
+        crawl_dispatch_deadline_seconds=300,
+        notification_dispatch_deadline_seconds=120,
+    )
+    assert ct_cfg.dispatch_deadline_seconds("crawl") == 300
+    assert ct_cfg.dispatch_deadline_seconds("notification") == 120
+
+    dispatcher = InMemoryCloudTasksDispatcher(max_attempts=4)
+    app = create_app(
+        job_config=job_repo.config,
+        user_config=user_repo.config,
+        sub_config=sub_repo.config,
+        queue_config=queue_repo.config,
+        scheduler_config=SchedulerConfig(max_attempts=4),
+        cloud_tasks_config=ct_cfg,
+        dispatcher=dispatcher,
+        crawler_service=CrawlerService(repository=job_repo, fetcher=CountingRetryFetcher()),
+        email_provider=MockEmailProvider(),
+        start_background_loops=False,
+    )
+    client = TestClient(app)
+
+    # Unauthorized requests to BOTH crawl and notification endpoints are rejected (401)
+    assert (
+        client.post(
+            "/tasks/crawl",
+            json={
+                "task_key": "crawl:retryco:2026-12-14",
+                "company_id": "retryco",
+                "company_name": ["RetryCo"],
+                "website": "https://boards.greenhouse.io/retryco",
+            },
+            headers={"X-CloudTasks-Token": "wrong-token"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/tasks/notification",
+            json={
+                "task_key": "notify:usr_r1:2026-12-14",
+                "user_id": "usr_r1",
+                "digest_key": "2026-12-14",
+            },
+        ).status_code
+        == 401
+    )
+
+    # Enqueue crawl task: attempt 0 fails (503) -> Cloud Tasks retries -> attempt 1 succeeds (200)
+    client.post("/schedule/trigger-crawl", json={"schedule_date": "2026-12-14"})
+    first_try = _dispatch_next_cloud_task(client, dispatcher, "crawl")
+    assert first_try.status_code == 503
+
+    second_try = _dispatch_next_cloud_task(client, dispatcher, "crawl")
+    assert second_try.status_code == 200
+    body = second_try.json()
+    assert body["status"] == "completed"
+    assert body["deduplicated"] is False
+    assert body["retry_count"] == 1
+    assert body["execution_duration_ms"] >= 0
+    assert len(job_repo.list_jobs(company_id="retryco")) == 1
+    assert discover_calls == 2
+
+    # Redelivering the exact same already-completed task_key skips without duplicating side effects
+    dup_crawl = client.post(
+        "/tasks/crawl",
+        json={
+            "task_key": "crawl:retryco:2026-12-14",
+            "company_id": "retryco",
+            "company_name": ["RetryCo"],
+            "website": "https://boards.greenhouse.io/retryco",
+        },
+        headers={"X-CloudTasks-Token": TEST_TOKEN, "X-CloudTasks-TaskRetryCount": "2"},
+    )
+    assert dup_crawl.status_code == 200
+    assert dup_crawl.json()["status"] == "skipped_already_completed"
+    assert dup_crawl.json()["deduplicated"] is True
+    assert discover_calls == 2
+    assert len(job_repo.list_jobs(company_id="retryco")) == 1

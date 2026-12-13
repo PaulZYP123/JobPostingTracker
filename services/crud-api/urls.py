@@ -39,20 +39,33 @@ def _build_default_stream_transport() -> StreamTransport:
 user_repo = UserRepository()
 sub_repo = SubscriptionRepository()
 stream_transport = _build_default_stream_transport()
+stream_bridge = RedisStreamBridge(transport=stream_transport)
 stream_handler = build_stream_operation_handler(
     user_repo=user_repo,
     sub_repo=sub_repo,
     stream_backend_name=stream_transport.backend_name,
+    wait_timeout_seconds=stream_bridge.wait_timeout_seconds,
+    gateway_deadline_seconds=stream_bridge.gateway_deadline_seconds,
 )
-stream_worker = AdapterStreamWorker(
-    transport=stream_transport,
-    handler=stream_handler,
-    max_workers=int(os.getenv("ADAPTER_WORKER_THREADS", "4")),
-)
-stream_worker.start()
-atexit.register(stream_worker.stop)
 
-stream_bridge = RedisStreamBridge(transport=stream_transport)
+# Embedded consumer defaults to true for single-VM staging; set ADAPTER_EMBEDDED_WORKER=false
+# when scaling out dedicated `python services/crud-api/stream_worker.py` worker processes.
+embedded_worker_enabled = os.getenv("ADAPTER_EMBEDDED_WORKER", "true").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+stream_worker = None
+if embedded_worker_enabled:
+    stream_worker = AdapterStreamWorker(
+        transport=stream_transport,
+        handler=stream_handler,
+        max_workers=int(os.getenv("ADAPTER_WORKER_THREADS", "4")),
+    )
+    stream_worker.start()
+    atexit.register(stream_worker.stop)
+
 token_verifier = GoogleOIDCTokenVerifier()
 
 urlpatterns = build_urlpatterns(

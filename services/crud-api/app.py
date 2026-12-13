@@ -75,6 +75,7 @@ def create_app(
     stream_transport: Any = None,
     start_stream_worker: bool = True,
     wait_timeout_seconds: Optional[float] = None,
+    gateway_deadline_seconds: Optional[float] = None,
     developer_api_key: Optional[str] = None,
     operation_hook: Optional[Callable[[Any], None]] = None,
 ) -> ScopedDjangoWSGIApp:
@@ -94,10 +95,17 @@ def create_app(
 
     resolved_transport = stream_transport or InMemoryStreamTransport()
     resolved_verifier = token_verifier or GoogleOIDCTokenVerifier()
+    bridge = RedisStreamBridge(
+        transport=resolved_transport,
+        wait_timeout_seconds=wait_timeout_seconds,
+        gateway_deadline_seconds=gateway_deadline_seconds,
+    )
     handler = build_stream_operation_handler(
         user_repo=user_repo,
         sub_repo=sub_repo,
         stream_backend_name=resolved_transport.backend_name,
+        wait_timeout_seconds=bridge.wait_timeout_seconds,
+        gateway_deadline_seconds=bridge.gateway_deadline_seconds,
         operation_hook=operation_hook,
     )
 
@@ -106,15 +114,10 @@ def create_app(
         worker = AdapterStreamWorker(
             transport=resolved_transport,
             handler=handler,
-            max_workers=4,
+            max_workers=int(os.getenv("ADAPTER_WORKER_THREADS", "4")),
         )
         worker.start()
         atexit.register(worker.stop)
-
-    bridge = RedisStreamBridge(
-        transport=resolved_transport,
-        wait_timeout_seconds=wait_timeout_seconds,
-    )
 
     urlconf_name = f"crud_api_urlconf_{uuid.uuid4().hex}"
     urlconf_module = types.ModuleType(urlconf_name)

@@ -475,6 +475,14 @@ class QueueRepository:
                 row = cur.fetchone()
         return self._deserialize_task(row) if row else None
 
+    def get_task_by_key(self, queue: QueueName, task_key: str) -> Optional[dict[str, Any]]:
+        table = self._table(queue)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT * FROM {table} WHERE task_key = %s", (task_key,))
+                row = cur.fetchone()
+        return self._deserialize_task(row) if row else None
+
     def list_tasks(
         self,
         queue: QueueName,

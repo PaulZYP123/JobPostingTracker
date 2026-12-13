@@ -19,6 +19,15 @@ def sanitize_cloud_task_id(task_key: str) -> str:
     return cleaned[:450]
 
 
+DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS = 300
+DEFAULT_NOTIFICATION_DISPATCH_DEADLINE_SECONDS = 120
+
+
+def _clamp_dispatch_deadline(seconds: int) -> int:
+    """Clamp HTTP task dispatch deadline to Cloud Tasks' supported 15s..1800s window."""
+    return max(15, min(1800, int(seconds)))
+
+
 @dataclass(frozen=True)
 class CloudTasksConfig:
     project_id: str
@@ -27,6 +36,8 @@ class CloudTasksConfig:
     notification_queue: str = "jobalerts-notification-queue"
     target_base_url: str = "http://34.42.168.179:8003"
     auth_token: str = ""
+    crawl_dispatch_deadline_seconds: int = DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS
+    notification_dispatch_deadline_seconds: int = DEFAULT_NOTIFICATION_DISPATCH_DEADLINE_SECONDS
 
     @classmethod
     def from_env(cls) -> "CloudTasksConfig":
@@ -41,6 +52,22 @@ class CloudTasksConfig:
                 "CLOUD_TASKS_TARGET_BASE_URL", "http://34.42.168.179:8003"
             ).rstrip("/"),
             auth_token=os.getenv("CLOUD_TASKS_AUTH_TOKEN", ""),
+            crawl_dispatch_deadline_seconds=_clamp_dispatch_deadline(
+                int(
+                    os.getenv(
+                        "CLOUD_TASKS_CRAWL_DISPATCH_DEADLINE_SECONDS",
+                        str(DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS),
+                    )
+                )
+            ),
+            notification_dispatch_deadline_seconds=_clamp_dispatch_deadline(
+                int(
+                    os.getenv(
+                        "CLOUD_TASKS_NOTIFICATION_DISPATCH_DEADLINE_SECONDS",
+                        str(DEFAULT_NOTIFICATION_DISPATCH_DEADLINE_SECONDS),
+                    )
+                )
+            ),
         )
 
     def queue_id(self, queue: QueueName) -> str:
@@ -49,6 +76,13 @@ class CloudTasksConfig:
     def target_url(self, queue: QueueName) -> str:
         path = "/tasks/crawl" if queue == "crawl" else "/tasks/notification"
         return f"{self.target_base_url}{path}"
+
+    def dispatch_deadline_seconds(self, queue: QueueName) -> int:
+        return _clamp_dispatch_deadline(
+            self.crawl_dispatch_deadline_seconds
+            if queue == "crawl"
+            else self.notification_dispatch_deadline_seconds
+        )
 
 
 class TaskDispatcher(Protocol):
@@ -112,8 +146,10 @@ class CloudTasksDispatcher:
             headers["X-CloudTasks-Token"] = self.config.auth_token
 
         body_payload = {**payload, "task_key": task_key}
+        deadline_seconds = self.config.dispatch_deadline_seconds(queue)
         task = self._tasks_v2.Task(
             name=task_name,
+            dispatch_deadline={"seconds": deadline_seconds},
             http_request=self._tasks_v2.HttpRequest(
                 http_method=self._tasks_v2.HttpMethod.POST,
                 url=target_url,
@@ -130,6 +166,7 @@ class CloudTasksDispatcher:
                 "task_key": task_key,
                 "cloud_task_name": created_task.name,
                 "target_url": target_url,
+                "dispatch_deadline_seconds": deadline_seconds,
                 "deduplicated": False,
                 "payload": body_payload,
             }
@@ -140,6 +177,7 @@ class CloudTasksDispatcher:
                 "task_key": task_key,
                 "cloud_task_name": task_name,
                 "target_url": target_url,
+                "dispatch_deadline_seconds": deadline_seconds,
                 "deduplicated": True,
                 "payload": body_payload,
             }
@@ -182,12 +220,29 @@ class CloudTasksDispatcher:
                 if q.retry_config and q.retry_config.max_backoff
                 else None
             ),
+            "max_doublings": q.retry_config.max_doublings if q.retry_config else None,
+            "max_retry_duration": (
+                f"{int(q.retry_config.max_retry_duration.total_seconds())}s"
+                if q.retry_config
+                and q.retry_config.max_retry_duration
+                and q.retry_config.max_retry_duration.total_seconds() > 0
+                else None
+            ),
             "max_concurrent_dispatches": (
                 q.rate_limits.max_concurrent_dispatches if q.rate_limits else None
             ),
             "max_dispatches_per_second": (
                 q.rate_limits.max_dispatches_per_second if q.rate_limits else None
             ),
+            "max_burst_size": (
+                q.rate_limits.max_burst_size if q.rate_limits else None
+            ),
+            "log_sampling_ratio": (
+                q.stackdriver_logging_config.sampling_ratio
+                if q.stackdriver_logging_config
+                else 0.0
+            ),
+            "dispatch_deadline_seconds": self.config.dispatch_deadline_seconds(queue),
         }
 
 

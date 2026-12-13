@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 import time
+import uuid
 from typing import Any, Callable, Optional
 
 from rest_framework import status
@@ -34,8 +35,10 @@ from gateway_auth import (
 )
 from redis_streams import (
     AdapterStreamTimeoutError,
+    AdapterStreamUnavailableError,
     RedisStreamBridge,
     StreamOperationRequest,
+    resolve_adapter_wait_timeout,
 )
 from serializers import (
     CompanyCreateSerializer,
@@ -93,9 +96,15 @@ def build_stream_operation_handler(
     user_repo: UserRepository,
     sub_repo: SubscriptionRepository,
     stream_backend_name: str,
+    wait_timeout_seconds: Optional[float] = None,
+    gateway_deadline_seconds: Optional[float] = None,
     operation_hook: Optional[Callable[[StreamOperationRequest], None]] = None,
 ) -> Callable[[StreamOperationRequest], tuple[int, Any]]:
     """Build the backend worker handler executing queued CRUD operations from Redis Streams."""
+    effective_wait, effective_deadline = resolve_adapter_wait_timeout(
+        wait_timeout_seconds=wait_timeout_seconds,
+        gateway_deadline_seconds=gateway_deadline_seconds,
+    )
 
     def _handle(req: StreamOperationRequest) -> tuple[int, Any]:
         if operation_hook is not None:
@@ -126,6 +135,8 @@ def build_stream_operation_handler(
                 "service": "crud-api",
                 "gateway_adapter": True,
                 "stream_backend": stream_backend_name,
+                "adapter_wait_timeout_seconds": effective_wait,
+                "gateway_deadline_seconds": effective_deadline,
                 "database_engine": user_repo.config.engine,
                 "databases": {
                     "users": user_repo.config.database,
@@ -402,16 +413,31 @@ class BaseGatewayAdapterView(APIView):
     stream_bridge: RedisStreamBridge = None  # type: ignore[assignment]
     developer_api_key: Optional[str] = None
 
+    def _resolve_request_id(self, request: Request) -> str:
+        return (request.headers.get("X-Request-ID") or "").strip() or f"req_{uuid.uuid4().hex}"
+
     def _authenticate_gateway_and_actor(
-        self, request: Request, *, enforce_csrf: bool = True
+        self,
+        request: Request,
+        *,
+        enforce_csrf: bool = True,
+        request_id: Optional[str] = None,
     ) -> tuple[Optional[ActorContext], Optional[Response]]:
+        req_id = request_id or self._resolve_request_id(request)
         try:
             self.token_verifier.verify_bearer_token(
                 request.headers.get("Authorization")
             )
         except GatewayAuthError as exc:
             return None, Response(
-                {"detail": str(exc)}, status=status.HTTP_401_UNAUTHORIZED
+                {
+                    "detail": str(exc),
+                    "error_code": "gateway_auth_failed",
+                    "retryable": False,
+                    "request_id": req_id,
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
             )
 
         try:
@@ -422,7 +448,14 @@ class BaseGatewayAdapterView(APIView):
             )
         except CSRFVerificationError as exc:
             return None, Response(
-                {"detail": str(exc)}, status=status.HTTP_403_FORBIDDEN
+                {
+                    "detail": str(exc),
+                    "error_code": "csrf_failed",
+                    "retryable": False,
+                    "request_id": req_id,
+                },
+                status=status.HTTP_403_FORBIDDEN,
+                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
             )
 
         return actor, None
@@ -434,7 +467,10 @@ class BaseGatewayAdapterView(APIView):
         operation: str,
         path_params: Optional[dict[str, str]] = None,
     ) -> Response:
-        actor, err_resp = self._authenticate_gateway_and_actor(request)
+        req_id = self._resolve_request_id(request)
+        actor, err_resp = self._authenticate_gateway_and_actor(
+            request, request_id=req_id
+        )
         if err_resp is not None or actor is None:
             return err_resp  # type: ignore[return-value]
 
@@ -445,7 +481,6 @@ class BaseGatewayAdapterView(APIView):
             else None
         )
         idem_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
-        req_id = (request.headers.get("X-Request-ID") or "").strip() or None
 
         try:
             stream_resp = self.stream_bridge.dispatch(
@@ -460,14 +495,48 @@ class BaseGatewayAdapterView(APIView):
                 request_id=req_id,
             )
         except AdapterStreamTimeoutError as exc:
+            resolved_id = exc.request_id or req_id
             return Response(
-                {"detail": str(exc)},
+                {
+                    "detail": str(exc),
+                    "error_code": "adapter_timeout",
+                    "retryable": True,
+                    "request_id": resolved_id,
+                },
                 status=status.HTTP_504_GATEWAY_TIMEOUT,
+                headers={
+                    "X-Request-ID": resolved_id,
+                    "X-Retryable": "true",
+                    "Retry-After": "2",
+                },
+            )
+        except AdapterStreamUnavailableError as exc:
+            resolved_id = exc.request_id or req_id
+            return Response(
+                {
+                    "detail": str(exc),
+                    "error_code": "stream_broker_unavailable",
+                    "retryable": True,
+                    "request_id": resolved_id,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                headers={
+                    "X-Request-ID": resolved_id,
+                    "X-Retryable": "true",
+                    "Retry-After": "2",
+                },
             )
 
         headers = {"X-Request-ID": stream_resp.request_id}
+        headers.update(stream_resp.headers)
         if stream_resp.replayed:
             headers["X-Idempotent-Replay"] = "true"
+        if stream_resp.status_code >= 400 and "X-Retryable" not in headers:
+            headers["X-Retryable"] = (
+                "true"
+                if stream_resp.status_code in (429, 500, 502, 503, 504)
+                else "false"
+            )
         return Response(
             stream_resp.body,
             status=stream_resp.status_code,
