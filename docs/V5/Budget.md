@@ -16,7 +16,7 @@ The prototype uses one e2-micro Compute Engine VM for FastAPI, the database, the
 
 ## Production launch
 
-Launch uses managed Google Cloud API Gateway. The React frontend, Django with its HTTP adapter, workers, cron, and Redis share one Compute Engine VM. The Django adapter uses Redis request and response streams. PostgreSQL runs on one single-zone Cloud SQL instance. Launch includes user-initiated Company Discovery, provider-specific crawlers including Workday, and odd-hour digests from a verified domain. The VM estimate assumes Redis fits on that VM. Measure API calls, peak search traffic, queue depth, and response times in staging.
+The launch estimate includes managed Google Cloud API Gateway at the HTTPS edge. The React frontend, Django application gateway, workers, cron, and Redis share one Compute Engine VM in this cost model. The application gateway uses separate Redis request and response streams. PostgreSQL runs on one single-zone Cloud SQL instance. The estimate assumes that the planned Google OAuth integration runs in Django, that the Auth database's user and session records fit in the same Cloud SQL instance, and that Redis fits on the VM. Launch includes user-initiated Company Discovery, provider-specific crawlers including Workday, and odd-hour digests from a verified domain. [V5 architecture](architecture.md#api-gateway)
 
 | Workload per month | Pilot | Small launch | Growth |
 | --- | ---: | ---: | ---: |

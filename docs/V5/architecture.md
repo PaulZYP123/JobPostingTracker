@@ -4,15 +4,17 @@ V5 builds on the [V4 architecture](../V4/architecture.md). The [issue log](Issue
 
 ## API Gateway
 
-The frontend sends API requests over HTTPS. The frontend host forwards its same-origin API paths to Google Cloud API Gateway. The gateway uses an OpenAPI configuration to route requests to the Django HTTP adapter at a separate backend address. The adapter verifies the gateway service account's ID token and applies Django session, CSRF, and permission checks to user requests. [Google Cloud routing](https://docs.cloud.google.com/api-gateway/docs/passing-data) · [Backend authentication](https://docs.cloud.google.com/api-gateway/docs/securing-backend-services)
+The diagram shows the application gateway implemented by the Django HTTP adapter. The frontend sends same-origin API requests over HTTPS. The frontend proxy forwards API requests through managed Google Cloud API Gateway, which uses OpenAPI to route them to Django. Django verifies the managed gateway's service-account ID token. [Google Cloud routing](https://docs.cloud.google.com/api-gateway/docs/passing-data) · [Backend authentication](https://docs.cloud.google.com/api-gateway/docs/securing-backend-services)
 
-For operations that use the queue, the adapter publishes requests with a request ID to Redis. Backend workers publish results with the same ID to a separate response stream. The adapter returns the matching result over HTTP and stops waiting before the gateway's deadline. Redis stays on the backend network.
+The browser-facing design uses Google OAuth for sign-in and sign-up. The Auth database stores login identities and sessions, and the application gateway handles sign-out. Session and authorization checks run before API routing. The current adapter uses signed session cookies, CSRF checks, and permission checks. Google user sign-in and persistent session storage are pending. [Frontend API integration](../../frontend/API.md)
 
-![Original API Gateway diagram with Redis request and response streams](images/API%20Gateway.png)
+For queued operations, API routing publishes a request with an ID to the Redis request stream. Backend services work from that stream and publish results with the same ID to a separate response stream. The adapter returns the matching result over HTTP before the managed gateway's deadline. Redis stays on the backend network.
+
+![V5 application gateway with Google OAuth, an auth database, session middleware, API routing, and separate Redis request and response streams](images/API%20Gateway.png)
 
 ## CRUD
 
-As the user types a company name, the frontend retries the search after 200 ms. CRUD searches the User database with a case-insensitive `ILIKE` match and returns company names and URLs. Selecting a result sends the selection to CRUD to update the user's record. Developers use curl to manage Career Site records.
+As the user types a company name, the frontend retries the search after 200 ms. CRUD searches the Career Site catalog with a case-insensitive PostgreSQL `ILIKE` match and returns company names and URLs. Selecting a result sends the selection to CRUD to update the user's record. Authorized developers manage Career Site records through the API.
 
 ![Company search, user selection, and developer CRUD](images/CRUD.png)
 
@@ -38,7 +40,7 @@ Cron reads company names and websites from the Career Site database and queues c
 
 ## Emailing
 
-At the start of each odd-numbered hour in the same time zone, cron reads the User database, combines preferences by user ID, and queues one Cloud Tasks job per user. The email worker selects active jobs that match the user's companies, job titles, and locations. It includes jobs newer than the last notification time. If that time is empty, it includes all active matches. The worker sends an email only when there are matches and updates the last notification time after sending.
+At the start of each odd-numbered hour in the same time zone, cron groups active subscriptions by user ID and queues one Cloud Tasks job per subscriber. The email worker selects active jobs that match the user's companies, job titles, and locations. The first digest includes all active matches. Later digests use per-job delivery history to exclude jobs already sent or whose delivery is still uncertain, so a job discovered during a send stays eligible for the next digest. The worker sends an email only when there are matches and updates the last notification time after successful delivery.
 
 ![Odd-hour email queue, job filtering, and notification timestamp update](images/Emailing.png)
 
@@ -46,8 +48,8 @@ At the start of each odd-numbered hour in the same time zone, cron reads the Use
 
 | Service | Role |
 | --- | --- |
-| API Gateway | Routes HTTPS requests to the Django HTTP adapter using a deployed OpenAPI configuration. |
-| Django HTTP adapter | Authenticates requests, publishes work to Redis, and returns the correlated worker response. |
+| Google Cloud API Gateway | Routes HTTPS requests to Django using OpenAPI and authenticates to Django with a service-account ID token. |
+| Application gateway (Django HTTP adapter) | Checks gateway identity, browser sessions, CSRF, and permissions. Routes queued work through Redis and returns the correlated worker response. Google OAuth sign-in and sign-up are planned. |
 | CRUD API | Searches company names and manages user records and career sites. |
 | Company Discovery | Verifies manually entered or automatically proposed career sites and checks for existing records. |
 | Scheduler | Queues crawls on even hours and digests on odd hours. |
@@ -58,6 +60,7 @@ At the start of each odd-numbered hour in the same time zone, cron reads the Use
 
 | Database | Stores |
 | --- | --- |
+| Auth (planned) | Login identities and session records for Google sign-in, sign-up, and sign-out. |
 | User | User IDs, email addresses, company lists, target job titles, locations, and last notification times. |
 | Career Site | Company IDs, unique company names, website URLs, and Human Review Needed flags. |
 | Job | Company names, job titles, locations, qualifications, posting URLs, timestamps, and active status. |
@@ -68,9 +71,9 @@ At the start of each odd-numbered hour in the same time zone, cron reads the Use
 | Prototype | Production Level (Planned) | What it does |
 | --- | --- | --- |
 | Python, FastAPI, Uvicorn, and Pydantic | Python, Django, and Django REST Framework (DRF) | **Backend.** Serves APIs and task endpoints. The Django HTTP adapter connects gateway routes to Redis Streams. |
-| — | Google Cloud API Gateway with OpenAPI | **API Gateway.** Routes public HTTPS API traffic to the Django backend. |
+| — | Google Cloud API Gateway with OpenAPI and the Django application gateway | **API routing.** The managed edge routes HTTPS traffic to Django, which checks access and hands queued operations to backend workers. |
 | curl and FastAPI's interactive docs | React, TypeScript, Vite, and Django Admin for staff | **Frontend.** Lets users find and follow companies and set job and email preferences. Staff can manage company records and review discovery results in Django Admin. |
-| Cloud Tasks shared token for worker endpoints | Google sign-in via django-allauth, Django sessions, and DRF session authentication | **Authentication.** Uses Django sessions and CSRF for same-origin browser API requests. The Django adapter separately verifies the gateway service account's ID token. Worker endpoints use separate service credentials. |
+| Cloud Tasks shared token for worker endpoints | Google OAuth and an Auth database for user and session records | **Authentication.** The current adapter uses signed session cookies and CSRF for same-origin API requests and checks the managed gateway's service-account ID token separately. Cloud Tasks uses separate service credentials. |
 | — | DRF permissions and ownership checks, plus Django staff permissions | **Authorization.** Limits subscribers to their own records and restricts company management to staff. The API filters subscription lists by the signed-in user and assigns ownership on the server. |
 | MySQL via PyMySQL | PostgreSQL on Google Cloud SQL | **Database.** Supports the `ILIKE` search and stores user preferences, career sites, job listings, and crawler scripts. |
 | Python scheduler and Google Cloud Tasks, with an in-memory dispatcher for tests | Cron, Cloud Tasks, and Redis Streams | **Scheduling and queues.** The Django adapter and its workers exchange messages over separate Redis request and response streams. Cron uses Cloud Tasks for even-hour crawls and odd-hour digests. |
