@@ -8,17 +8,7 @@ The frontend sends API requests over HTTPS. The frontend host forwards its same-
 
 For operations that use the queue, the adapter publishes requests with a request ID to Redis. Backend workers publish results with the same ID to a separate response stream. The adapter returns the matching result over HTTP and stops waiting before the gateway's deadline. Redis stays on the backend network.
 
-```mermaid
-flowchart LR
-    Frontend["Frontend (same-origin API paths)"] <-->|HTTPS| Gateway["Google Cloud API Gateway"]
-    Gateway <-->|HTTPS| Adapter["Django HTTP adapter"]
-    Adapter --> Requests["Redis request stream"]
-    Requests --> Workers["Backend workers"]
-    Workers --> Responses["Redis response stream"]
-    Responses --> Adapter
-```
-
-[Original gateway sketch](images/API%20Gateway.png)
+![Original API Gateway diagram with Redis request and response streams](images/API%20Gateway.png)
 
 ## CRUD
 
