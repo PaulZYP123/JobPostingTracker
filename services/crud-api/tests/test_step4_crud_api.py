@@ -1,4 +1,4 @@
-"""Verification tests for V2 Roadmap Step 4: CRUD API + Digest Impact against MySQL."""
+"""Verification tests for the Django REST Framework CRUD API + Digest Impact against MySQL."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ import os
 import sys
 from pathlib import Path
 
+import httpx
 import pytest
 from dotenv import load_dotenv
-from fastapi.testclient import TestClient
 
 from databases.jobs.repository import JobRepository, MySQLConfig
 from databases.subscriptions.repository import SubscriptionRepository
@@ -66,9 +66,11 @@ def test_env():
 
     create_app = _load_crud_create_app()
     app = create_app(user_config=user_cfg, sub_config=sub_cfg)
-    client = TestClient(app)
-
-    yield client, job_repo, user_repo, sub_repo
+    with httpx.Client(
+        transport=httpx.WSGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        yield client, job_repo, user_repo, sub_repo
 
     job_repo.reset_tables()
     user_repo.reset_tables()
@@ -342,3 +344,79 @@ def test_subscription_changes_via_crud_api_affect_subsequent_digests(test_env) -
     d3 = notifier.send_digest_for_user(user_id="usr_eva", digest_key="2026-12-08")
     assert d3.status == "no_new_jobs"
     assert d3.job_count == 0
+
+
+def test_django_drf_aliases_filtering_and_pagination_limits(test_env) -> None:
+    """Verify /health, /api/v1 aliases, field aliases, filtering, and limit bounds on DRF."""
+    client, _, _, _ = test_env
+
+    # Health endpoints (both root and /api/v1 alias)
+    for health_path in ("/health", "/api/v1/health"):
+        h = client.get(health_path)
+        assert h.status_code == 200
+        body = h.json()
+        assert body["status"] == "ok"
+        assert body["service"] == "crud-api"
+        assert "users" in body["databases"] and "subscriptions" in body["databases"]
+
+    # Create 3 users via /api/v1/users (one inactive)
+    for idx in range(1, 4):
+        res = client.post(
+            "/api/v1/users",
+            json={"user_id": f"usr_p{idx}", "email": f"p{idx}@example.com"},
+        )
+        assert res.status_code == 201
+    assert client.patch("/api/v1/users/usr_p3", json={"is_active": False}).status_code == 200
+    assert client.patch("/api/v1/users/usr_p2", json={"email": "p1@example.com"}).status_code == 409
+    assert client.patch("/api/v1/users/usr_p2", json={"email": "not-valid"}).status_code == 422
+
+    # Pagination limit & active_only filtering on /users
+    assert len(client.get("/api/v1/users?limit=2").json()) == 2
+    assert len(client.get("/api/v1/users?active_only=true").json()) == 2
+    assert client.get("/users?limit=0").status_code == 422
+    assert client.get("/users?limit=501").status_code == 422
+    assert client.get("/users?active_only=maybe").status_code == 422
+
+    # Company field aliases (id, company_name, website) & PATCH via /api/v1/companies
+    comp = client.post(
+        "/api/v1/companies",
+        json={
+            "id": "acme",
+            "company_name": "Acme Corp",
+            "website": "https://careers.acme.com/jobs",
+        },
+    )
+    assert comp.status_code == 201
+    assert comp.json()["id"] == "acme"
+    assert comp.json()["name"] == "Acme Corp"
+    assert comp.json()["career_url"] == "https://careers.acme.com/jobs"
+
+    comp_upd = client.patch(
+        "/api/v1/companies/acme",
+        json={"url": "https://jobs.acme.com/openings"},
+    )
+    assert comp_upd.status_code == 200
+    assert comp_upd.json()["career_url"] == "https://jobs.acme.com/openings"
+    assert client.get("/api/v1/companies/missing").status_code == 404
+
+    # Subscriptions with target_job alias, filtering, limit, and /api/v1/crawl-plan
+    sub1 = client.post(
+        "/api/v1/subscriptions",
+        json={"user_id": "usr_p1", "company_id": "acme", "target_job": "Backend Engineer"},
+    )
+    sub2 = client.post(
+        "/api/v1/subscriptions",
+        json={"user_id": "usr_p2", "company_id": "acme", "target_jobs": ["ML Engineer"]},
+    )
+    assert sub1.status_code == 201 and sub2.status_code == 201
+    assert sub1.json()["target_jobs"] == ["Backend Engineer"]
+    assert len(client.get("/api/v1/subscriptions?user_id=usr_p1").json()) == 1
+    assert len(client.get("/api/v1/subscriptions?company_id=acme&limit=1").json()) == 1
+    assert client.get("/api/v1/subscriptions?limit=999").status_code == 422
+
+    plan = client.get("/api/v1/crawl-plan").json()
+    assert len(plan) == 1
+    assert plan[0]["company_id"] == "acme"
+    assert plan[0]["subscriber_count"] == 2
+    assert set(plan[0]["target_job"]) == {"Backend Engineer", "ML Engineer"}
+
