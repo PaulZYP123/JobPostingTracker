@@ -1,0 +1,673 @@
+swagger: "2.0"
+info:
+  title: JobPostingTracker V5 API Gateway
+  description: >-
+    Google Cloud API Gateway OpenAPI 2.0 specification routing public HTTPS
+    requests to the authenticated Django HTTP adapter on jobalerts-vm.
+  version: "5.0.0"
+schemes:
+  - https
+produces:
+  - application/json
+
+x-google-backend:
+  address: https://34-42-168-179.sslip.io/gateway
+  jwt_audience: https://34-42-168-179.sslip.io/gateway
+  path_translation: APPEND_PATH_TO_ADDRESS
+  deadline: 30.0
+
+paths:
+  /health:
+    get:
+      operationId: getHealthRoot
+      summary: Service, database, and Redis adapter health check
+      responses:
+        "200":
+          description: OK
+
+  /crawl-plan:
+    get:
+      operationId: getCrawlPlanRoot
+      summary: List deduplicated active companies to crawl (staff or developer)
+      responses:
+        "200":
+          description: OK
+
+  /users:
+    get:
+      operationId: listUsersRoot
+      summary: List own profile or all profiles for staff
+      parameters:
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/User"
+    post:
+      operationId: createUserRoot
+      summary: Create a user (staff or developer)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/UserCreate"
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: "#/definitions/User"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+
+  /users/{user_id}:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getUserRoot
+      summary: Get user by ID
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/User"
+    patch:
+      operationId: updateUserRoot
+      summary: Update user by ID
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/UserPatch"
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/User"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+    delete:
+      operationId: deleteUserRoot
+      summary: Delete user by ID
+      responses:
+        "200":
+          description: OK
+
+  /companies:
+    get:
+      operationId: listCompaniesRoot
+      summary: List or case-insensitively search companies
+      parameters:
+        - name: q
+          in: query
+          required: false
+          type: string
+        - name: search
+          in: query
+          required: false
+          type: string
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/Company"
+    post:
+      operationId: createCompanyRoot
+      summary: Create a company career site (staff or developer)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/CompanyCreate"
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: "#/definitions/Company"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+
+  /companies/{company_id}:
+    parameters:
+      - name: company_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getCompanyRoot
+      summary: Get company by ID
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/Company"
+    patch:
+      operationId: updateCompanyRoot
+      summary: Update company by ID (staff or developer)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/CompanyPatch"
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/Company"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+    delete:
+      operationId: deleteCompanyRoot
+      summary: Delete company by ID (staff or developer)
+      responses:
+        "200":
+          description: OK
+        "409":
+          description: Company has subscriptions. Archive it with is_active set to false.
+
+  /subscriptions:
+    get:
+      operationId: listSubscriptionsRoot
+      summary: List subscriptions (filtered to signed-in subscriber when authenticated)
+      parameters:
+        - name: user_id
+          in: query
+          required: false
+          type: string
+        - name: company_id
+          in: query
+          required: false
+          type: string
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+    post:
+      operationId: createSubscriptionRoot
+      summary: Create a subscription
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+      responses:
+        "201":
+          description: Created
+
+  /subscriptions/{subscription_id}:
+    parameters:
+      - name: subscription_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getSubscriptionRoot
+      summary: Get subscription by ID
+      responses:
+        "200":
+          description: OK
+    patch:
+      operationId: updateSubscriptionRoot
+      summary: Update subscription by ID
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+      responses:
+        "200":
+          description: OK
+    delete:
+      operationId: deleteSubscriptionRoot
+      summary: Delete subscription by ID
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/health:
+    get:
+      operationId: getHealthV1
+      summary: Service, database, and Redis adapter health check (v1)
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/crawl-plan:
+    get:
+      operationId: getCrawlPlanV1
+      summary: List deduplicated active companies to crawl (staff or developer) (v1)
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/auth/csrf:
+    get:
+      operationId: getCsrfTokenV1
+      summary: Issue same-origin CSRF cookie and token
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/auth/session:
+    get:
+      operationId: getSessionV1
+      summary: Inspect current signed Django session
+      responses:
+        "200":
+          description: OK
+    post:
+      operationId: createSessionV1
+      summary: Issue a signed session from a trusted backend with the developer key
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+      responses:
+        "200":
+          description: OK
+    delete:
+      operationId: deleteSessionV1
+      summary: Clear current session cookie
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/users:
+    get:
+      operationId: listUsersV1
+      summary: List own profile or all profiles for staff (v1)
+      parameters:
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/User"
+    post:
+      operationId: createUserV1
+      summary: Create a user (staff or developer) (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/UserCreate"
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: "#/definitions/User"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+
+  /api/v1/users/{user_id}:
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getUserV1
+      summary: Get user by ID (v1)
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/User"
+    patch:
+      operationId: updateUserV1
+      summary: Update user by ID (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/UserPatch"
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/User"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+    delete:
+      operationId: deleteUserV1
+      summary: Delete user by ID (v1)
+      responses:
+        "200":
+          description: OK
+
+  /api/v1/companies:
+    get:
+      operationId: listCompaniesV1
+      summary: List or case-insensitively search companies (v1)
+      parameters:
+        - name: q
+          in: query
+          required: false
+          type: string
+        - name: search
+          in: query
+          required: false
+          type: string
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+          schema:
+            type: array
+            items:
+              $ref: "#/definitions/Company"
+    post:
+      operationId: createCompanyV1
+      summary: Create a company career site (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/CompanyCreate"
+      responses:
+        "201":
+          description: Created
+          schema:
+            $ref: "#/definitions/Company"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+
+  /api/v1/companies/{company_id}:
+    parameters:
+      - name: company_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getCompanyV1
+      summary: Get company by ID (v1)
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/Company"
+    patch:
+      operationId: updateCompanyV1
+      summary: Update company by ID (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            $ref: "#/definitions/CompanyPatch"
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: "#/definitions/Company"
+        "409":
+          description: Duplicate identifier, email or company name
+        "422":
+          description: Invalid fields or unavailable selection
+    delete:
+      operationId: deleteCompanyV1
+      summary: Delete company by ID (v1)
+      responses:
+        "200":
+          description: OK
+        "409":
+          description: Company has subscriptions. Archive it with is_active set to false.
+
+  /api/v1/subscriptions:
+    get:
+      operationId: listSubscriptionsV1
+      summary: List subscriptions (v1)
+      parameters:
+        - name: user_id
+          in: query
+          required: false
+          type: string
+        - name: company_id
+          in: query
+          required: false
+          type: string
+        - name: active_only
+          in: query
+          required: false
+          type: string
+        - name: limit
+          in: query
+          required: false
+          type: integer
+      responses:
+        "200":
+          description: OK
+    post:
+      operationId: createSubscriptionV1
+      summary: Create a subscription (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+      responses:
+        "201":
+          description: Created
+
+  /api/v1/subscriptions/{subscription_id}:
+    parameters:
+      - name: subscription_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getSubscriptionV1
+      summary: Get subscription by ID (v1)
+      responses:
+        "200":
+          description: OK
+    patch:
+      operationId: updateSubscriptionV1
+      summary: Update subscription by ID (v1)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+      responses:
+        "200":
+          description: OK
+    delete:
+      operationId: deleteSubscriptionV1
+      summary: Delete subscription by ID (v1)
+      responses:
+        "200":
+          description: OK
+
+definitions:
+  StringList:
+    type: array
+    items:
+      type: string
+  UserFields:
+    type: object
+    properties:
+      email:
+        type: string
+        format: email
+      display_name:
+        type: string
+      timezone:
+        type: string
+      digest_hour:
+        type: integer
+        minimum: 0
+        maximum: 23
+      new_subscriber_policy:
+        type: string
+        enum: [only_new, include_existing]
+      followed_company_ids:
+        type: array
+        description: Add or reactivate these active companies. Use subscription CRUD to unfollow.
+        maxItems: 500
+        items:
+          type: string
+      target_titles:
+        $ref: "#/definitions/StringList"
+      locations:
+        $ref: "#/definitions/StringList"
+  UserPatch:
+    allOf:
+      - $ref: "#/definitions/UserFields"
+      - type: object
+        properties:
+          is_active:
+            type: boolean
+  UserCreate:
+    allOf:
+      - $ref: "#/definitions/UserFields"
+      - type: object
+        required: [email]
+        properties:
+          user_id:
+            type: string
+  User:
+    allOf:
+      - $ref: "#/definitions/UserPatch"
+      - type: object
+        properties:
+          id:
+            type: string
+          last_notified_at:
+            description: Unix seconds of the latest successful delivery, null before first delivery.
+            type: integer
+            format: int64
+            readOnly: true
+            x-nullable: true
+  CompanyFields:
+    type: object
+    properties:
+      name:
+        type: string
+        description: Unique after trimming and case normalization.
+      career_url:
+        type: string
+        format: uri
+      human_review_needed:
+        type: boolean
+        description: Staff and developers only.
+  CompanyPatch:
+    allOf:
+      - $ref: "#/definitions/CompanyFields"
+      - type: object
+        properties:
+          is_active:
+            type: boolean
+  CompanyCreate:
+    allOf:
+      - $ref: "#/definitions/CompanyFields"
+      - type: object
+        required: [name, career_url]
+        properties:
+          company_id:
+            type: string
+  Company:
+    allOf:
+      - $ref: "#/definitions/CompanyPatch"
+      - type: object
+        properties:
+          id:
+            type: string

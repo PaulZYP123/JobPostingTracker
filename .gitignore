@@ -5,7 +5,12 @@ __pycache__/
 venv/
 .pytest_cache/
 .env
+backend/.env
+frontend/.env.local
 *.db
 *.db-wal
 *.db-shm
+backend/services/notification/outbox/
 services/notification/outbox/
+frontend/node_modules/
+frontend/dist/

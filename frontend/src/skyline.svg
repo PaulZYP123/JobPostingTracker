@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="460" height="215" fill="none">
+<defs>
+<pattern id="w" width="12" height="14" patternUnits="userSpaceOnUse"><rect width="5" height="8" fill="#eff7ff" opacity=".74" rx="1"/></pattern>
+<linearGradient id="sky" x2="0" y2="1"><stop stop-color="#97c6ff"/><stop offset="1" stop-color="#e3f1ff"/></linearGradient>
+<g id="tower"><path d="M0 0h54v180H0z" fill="url(#sky)"/><path d="M54 0l18 9v171H54" fill="#7cadee"/><path d="M6 6h44v170H6z" fill="url(#w)"/></g>
+</defs>
+<circle cx="339" cy="156" r="139" fill="#d4e8ff"/>
+<path d="M94 76q0-13 17-13a20 20 0 0140 0q15 0 15 13M350 48q0-11 17-11a20 20 0 0140 0q15 0 15 11" fill="white"/>
+<path fill="#bedcff" d="M40 215v-40h40v-41h38v18h38V92h70v59h34V64h43v48h100V83h57v132"/>
+<use href="#tower" x="183" y="104"/>
+<path stroke="#548fe3" stroke-width="3" d="M322 18v60"/>
+<path fill="#76aaf4" d="M280 215V70h11V53h15V39h32v14h14v17h11v145"/>
+<path stroke="#c1deff" stroke-width="6" d="M291 78v140m14-140v140m14-140v140m14-140v140m14-140v140"/>
+<use href="#tower" x="383" y="90"/>
+<use href="#tower" x="244" y="138"/>
+<use href="#tower" x="121" y="160"/>
+<path stroke="#538de4" stroke-dasharray="4 5" d="M10 143C170 165 90 20 224 51"/>
+<path fill="#266aea" d="M190 43l77-14-44 51-4-24z"/><path fill="#aaccff" d="M219 56l48-27-55 25-2 16z"/>
+</svg>

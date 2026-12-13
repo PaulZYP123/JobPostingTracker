@@ -1,0 +1,745 @@
+"""Django HTTP Adapter views & Redis stream worker handler for Google Cloud API Gateway (V5)."""
+
+from __future__ import annotations
+
+import time
+import uuid
+from typing import Any, Callable, Optional
+
+from rest_framework import status
+from rest_framework.request import Request
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from databases.db import db_connection
+from databases.subscriptions.repository import (
+    CompanyInUseError,
+    InvalidCompanySelection,
+    DuplicateCompanyError,
+    DuplicateSubscriptionError,
+    SubscriptionRepository,
+)
+from databases.users.repository import DuplicateUserError, UserRepository
+from services.crawler.utils import slugify_company
+
+from gateway_auth import (
+    CSRF_COOKIE_NAME,
+    SESSION_COOKIE_NAME,
+    SESSION_MAX_AGE_SECONDS,
+    ActorContext,
+    CSRFVerificationError,
+    GatewayAuthError,
+    GatewayTokenVerifier,
+    dump_session_cookie,
+    issue_csrf_token,
+    resolve_actor_and_verify_csrf,
+)
+from redis_streams import (
+    AdapterStreamTimeoutError,
+    AdapterStreamUnavailableError,
+    RedisStreamBridge,
+    StreamOperationRequest,
+    resolve_adapter_wait_timeout,
+)
+from serializers import (
+    CompanyCatalogSerializer,
+    CompanyCreateSerializer,
+    CompanyOutSerializer,
+    CompanyUpdateSerializer,
+    SubscriptionCreateSerializer,
+    SubscriptionOutSerializer,
+    SubscriptionUpdateSerializer,
+    UserCreateSerializer,
+    UserOutSerializer,
+    UserUpdateSerializer,
+)
+
+
+def _parse_bool_param(
+    params: dict[str, str], name: str, *, default: bool = False
+) -> tuple[bool, Optional[tuple[int, dict[str, Any]]]]:
+    raw = params.get(name)
+    if raw is None:
+        return default, None
+    cleaned = str(raw).strip().lower()
+    if cleaned in ("true", "1", "yes", "on"):
+        return True, None
+    if cleaned in ("false", "0", "no", "off"):
+        return False, None
+    return default, (
+        status.HTTP_422_UNPROCESSABLE_ENTITY,
+        {"detail": f"Invalid boolean value for query parameter '{name}': {raw}"},
+    )
+
+
+def _parse_int_param(
+    params: dict[str, str], name: str, *, default: int, ge: int, le: int
+) -> tuple[int, Optional[tuple[int, dict[str, Any]]]]:
+    raw = params.get(name)
+    if raw is None:
+        return default, None
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        return default, (
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            {"detail": f"Invalid integer value for query parameter '{name}': {raw}"},
+        )
+    if val < ge or val > le:
+        return default, (
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            {"detail": f"Query parameter '{name}' must be between {ge} and {le}"},
+        )
+    return val, None
+
+
+def build_stream_operation_handler(
+    *,
+    user_repo: UserRepository,
+    sub_repo: SubscriptionRepository,
+    stream_backend_name: str,
+    wait_timeout_seconds: Optional[float] = None,
+    gateway_deadline_seconds: Optional[float] = None,
+    operation_hook: Optional[Callable[[StreamOperationRequest], None]] = None,
+) -> Callable[[StreamOperationRequest], tuple[int, Any]]:
+    """Build the backend worker handler executing queued CRUD operations from Redis Streams."""
+    effective_wait, effective_deadline = resolve_adapter_wait_timeout(
+        wait_timeout_seconds=wait_timeout_seconds,
+        gateway_deadline_seconds=gateway_deadline_seconds,
+    )
+
+    def profiles(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        follows = sub_repo.followed_company_ids([row["id"] for row in rows])
+        return [dict(row, followed_company_ids=follows[row["id"]]) for row in rows]
+
+    def save_profile(data: dict[str, Any], user_id: Optional[str] = None) -> tuple[int, Any]:
+        fields = dict(data)
+        selected = fields.pop("followed_company_ids", [])
+        try:
+            # Keep the profile write uncommitted until the entire selection succeeds.
+            with db_connection(user_repo.config) as conn:
+                if user_id is None:
+                    row = user_repo.create_user(connection=conn, **fields)
+                else:
+                    row = user_repo.update_user(user_id, connection=conn, **fields)
+                if row is None:
+                    return status.HTTP_404_NOT_FOUND, {"detail": f"User not found: {user_id}"}
+                sub_repo.follow_companies(
+                    row["id"], selected,
+                    include_existing_jobs=row["new_subscriber_policy"] == "include_existing",
+                )
+        except InvalidCompanySelection as exc:
+            return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": {"followed_company_ids": [str(exc)]}}
+        except DuplicateUserError as exc:
+            return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+        code = status.HTTP_201_CREATED if user_id is None else status.HTTP_200_OK
+        return code, UserOutSerializer(profiles([row])[0]).data
+
+    def _handle(req: StreamOperationRequest) -> tuple[int, Any]:
+        if operation_hook is not None:
+            operation_hook(req)
+
+        op = req.operation
+        actor = req.actor
+        is_staff = bool(actor.get("is_staff"))
+        actor_uid = actor.get("user_id")
+        is_authed = bool(actor.get("authenticated"))
+        q = req.query_params
+        p = req.path_params
+        body = req.body if isinstance(req.body, dict) else {}
+
+        # Optional synthetic delay parameter used strictly in concurrency/out-of-order tests
+        delay_ms_raw = q.get("_test_delay_ms")
+        if delay_ms_raw:
+            try:
+                delay_s = max(0.0, min(5.0, int(delay_ms_raw) / 1000.0))
+                if delay_s > 0:
+                    time.sleep(delay_s)
+            except ValueError:
+                pass
+
+        if op == "health":
+            return status.HTTP_200_OK, {
+                "status": "ok",
+                "service": "crud-api",
+                "gateway_adapter": True,
+                "stream_backend": stream_backend_name,
+                "adapter_wait_timeout_seconds": effective_wait,
+                "gateway_deadline_seconds": effective_deadline,
+                "database_engine": user_repo.config.engine,
+                "databases": {
+                    "users": user_repo.config.database,
+                    "subscriptions": sub_repo.config.database,
+                },
+            }
+
+        if op not in ("companies_list", "companies_get"):
+            if not is_authed or not actor_uid:
+                return status.HTTP_401_UNAUTHORIZED, {"detail": "Authentication required"}
+            if not is_staff and op in (
+                "users_create", "crawl_plan", "companies_create", "companies_update", "companies_delete"
+            ):
+                return status.HTTP_403_FORBIDDEN, {"detail": "Staff or developer access required"}
+
+        if op == "crawl_plan":
+            return status.HTTP_200_OK, sub_repo.list_companies_to_crawl()
+
+        # --- Users ---
+        if op == "users_list":
+            active_only, err = _parse_bool_param(q, "active_only", default=False)
+            if err:
+                return err
+            limit, err = _parse_int_param(q, "limit", default=100, ge=1, le=500)
+            if err:
+                return err
+            if not is_staff:
+                own = user_repo.get_user(actor_uid)
+                rows = [own] if (own and (not active_only or own["is_active"])) else []
+            else:
+                rows = user_repo.list_users(active_only=active_only, limit=limit)
+            return status.HTTP_200_OK, UserOutSerializer(profiles(rows), many=True).data
+
+        if op == "users_create":
+            ser = UserCreateSerializer(data=req.body)
+            if not ser.is_valid():
+                return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+            return save_profile(ser.validated_data)
+
+        if op in ("users_get", "users_update", "users_delete"):
+            target_uid = p["user_id"]
+            if not is_staff and actor_uid != target_uid:
+                return status.HTTP_403_FORBIDDEN, {
+                    "detail": "Subscribers may only access their own user record"
+                }
+            if op == "users_get":
+                row = user_repo.get_user(target_uid)
+                if row is None:
+                    return status.HTTP_404_NOT_FOUND, {
+                        "detail": f"User not found: {target_uid}"
+                    }
+                return status.HTTP_200_OK, UserOutSerializer(profiles([row])[0]).data
+
+            if op == "users_update":
+                ser = UserUpdateSerializer(data=req.body)
+                if not ser.is_valid():
+                    return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+                return save_profile(ser.validated_data, target_uid)
+
+            deleted = user_repo.delete_user(target_uid)
+            if not deleted:
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"User not found: {target_uid}"
+                }
+            removed_subs = sub_repo.delete_subscriptions_for_user(target_uid)
+            return status.HTTP_200_OK, {
+                "deleted": True,
+                "user_id": target_uid,
+                "removed_subscriptions": removed_subs,
+            }
+
+        # --- Companies ---
+        company_output = CompanyOutSerializer if is_staff else CompanyCatalogSerializer
+        if op == "companies_list":
+            active_only, err = _parse_bool_param(q, "active_only", default=False)
+            if err:
+                return err
+            active_only = active_only or not is_staff
+            search_q = (q.get("q") or q.get("search") or "").strip()
+            if search_q:
+                limit, err = _parse_int_param(q, "limit", default=50, ge=1, le=500)
+                if err:
+                    return err
+                rows = sub_repo.search_companies(
+                    search_q, active_only=active_only, limit=limit
+                )
+            else:
+                rows = sub_repo.list_companies(active_only=active_only)
+            return status.HTTP_200_OK, company_output(rows, many=True).data
+
+        if op in ("companies_create", "companies_update", "companies_delete"):
+            if op == "companies_create":
+                ser = CompanyCreateSerializer(data=req.body)
+                if not ser.is_valid():
+                    return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+                d = ser.validated_data
+                resolved_id = d.get("company_id") or slugify_company(
+                    d["name"], d["career_url"]
+                )
+                try:
+                    row = sub_repo.create_company(
+                        company_id=resolved_id,
+                        name=d["name"],
+                        career_url=d["career_url"],
+                        human_review_needed=d["human_review_needed"],
+                    )
+                except DuplicateCompanyError as exc:
+                    return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+                return status.HTTP_201_CREATED, CompanyOutSerializer(row).data
+
+            cid = p["company_id"]
+            if op == "companies_update":
+                ser = CompanyUpdateSerializer(data=req.body)
+                if not ser.is_valid():
+                    return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+                try:
+                    row = sub_repo.update_company(cid, **ser.validated_data)
+                except DuplicateCompanyError as exc:
+                    return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+                if row is None:
+                    return status.HTTP_404_NOT_FOUND, {
+                        "detail": f"Company not found: {cid}"
+                    }
+                return status.HTTP_200_OK, CompanyOutSerializer(row).data
+
+            try:
+                deleted = sub_repo.delete_company(cid)
+            except CompanyInUseError as exc:
+                return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+            if not deleted:
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"Company not found: {cid}"
+                }
+            return status.HTTP_200_OK, {"deleted": True, "company_id": cid}
+
+        if op == "companies_get":
+            cid = p["company_id"]
+            row = sub_repo.get_company(cid)
+            if row is None or (not is_staff and not row["is_active"]):
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"Company not found: {cid}"
+                }
+            return status.HTTP_200_OK, company_output(row).data
+
+        # --- Subscriptions ---
+        if op == "subscriptions_list":
+            active_only, err = _parse_bool_param(q, "active_only", default=False)
+            if err:
+                return err
+            limit, err = _parse_int_param(q, "limit", default=100, ge=1, le=500)
+            if err:
+                return err
+            # Filter subscription list to signed-in subscriber on the server (V5 authorization)
+            effective_uid = (
+                actor_uid if not is_staff else (q.get("user_id") or None)
+            )
+            company_id = q.get("company_id") or None
+            rows = sub_repo.list_subscriptions(
+                user_id=effective_uid,
+                company_id=company_id,
+                active_only=active_only,
+                limit=limit,
+            )
+            return status.HTTP_200_OK, SubscriptionOutSerializer(rows, many=True).data
+
+        if op == "subscriptions_create":
+            payload = dict(body) if isinstance(req.body, dict) else req.body
+            if not is_staff and isinstance(payload, dict):
+                if "user_id" in payload and payload["user_id"] != actor_uid:
+                    return status.HTTP_403_FORBIDDEN, {
+                        "detail": "Subscribers cannot create subscriptions for other users"
+                    }
+                payload["user_id"] = actor_uid
+
+            ser = SubscriptionCreateSerializer(data=payload)
+            if not ser.is_valid():
+                return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+            d = ser.validated_data
+
+            user = user_repo.get_user(d["user_id"])
+            if user is None:
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"Referenced user does not exist: {d['user_id']}"
+                }
+            company = sub_repo.get_company(d["company_id"])
+            if company is None or (not is_staff and not company["is_active"]):
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"Referenced company does not exist: {d['company_id']}"
+                }
+            include_existing = (
+                d["include_existing_jobs"]
+                if d.get("include_existing_jobs") is not None
+                else (user["new_subscriber_policy"] == "include_existing")
+            )
+            try:
+                row = sub_repo.create_subscription(
+                    user_id=user["id"],
+                    company_id=company["id"],
+                    target_jobs=d["target_jobs"],
+                    target_locations=d["target_locations"],
+                    include_existing_jobs=include_existing,
+                )
+            except DuplicateSubscriptionError as exc:
+                return status.HTTP_409_CONFLICT, {"detail": str(exc)}
+            return status.HTTP_201_CREATED, SubscriptionOutSerializer(row).data
+
+        if op in ("subscriptions_get", "subscriptions_update", "subscriptions_delete"):
+            sid = p["subscription_id"]
+            existing = sub_repo.get_subscription(sid)
+            if existing is None:
+                return status.HTTP_404_NOT_FOUND, {
+                    "detail": f"Subscription not found: {sid}"
+                }
+            if not is_staff and existing["user_id"] != actor_uid:
+                return status.HTTP_403_FORBIDDEN, {
+                    "detail": "Subscribers may only access their own subscriptions"
+                }
+            if op == "subscriptions_get":
+                return status.HTTP_200_OK, SubscriptionOutSerializer(existing).data
+
+            if op == "subscriptions_update":
+                ser = SubscriptionUpdateSerializer(data=req.body)
+                if not ser.is_valid():
+                    return status.HTTP_422_UNPROCESSABLE_ENTITY, {"detail": ser.errors}
+                d = ser.validated_data
+                row = sub_repo.update_subscription(
+                    sid,
+                    target_jobs=d.get("target_jobs"),
+                    target_locations=d.get("target_locations"),
+                    include_existing_jobs=d.get("include_existing_jobs"),
+                    is_active=d.get("is_active"),
+                )
+                if row is None:
+                    return status.HTTP_404_NOT_FOUND, {
+                        "detail": f"Subscription not found: {sid}"
+                    }
+                return status.HTTP_200_OK, SubscriptionOutSerializer(row).data
+
+            sub_repo.delete_subscription(sid)
+            return status.HTTP_200_OK, {"deleted": True, "subscription_id": sid}
+
+        return status.HTTP_400_BAD_REQUEST, {"detail": f"Unknown operation: {op}"}
+
+    return _handle
+
+
+class BaseGatewayAdapterView(APIView):
+    """Base DRF view verifying API Gateway OIDC ID tokens, sessions, CSRF, and bridging to Redis."""
+
+    user_repo: UserRepository = None  # type: ignore[assignment]
+    sub_repo: SubscriptionRepository = None  # type: ignore[assignment]
+    token_verifier: GatewayTokenVerifier = None  # type: ignore[assignment]
+    stream_bridge: RedisStreamBridge = None  # type: ignore[assignment]
+    developer_api_key: Optional[str] = None
+
+    def _resolve_request_id(self, request: Request) -> str:
+        return (request.headers.get("X-Request-ID") or "").strip() or f"req_{uuid.uuid4().hex}"
+
+    def _authenticate_gateway_and_actor(
+        self,
+        request: Request,
+        *,
+        enforce_csrf: bool = True,
+        request_id: Optional[str] = None,
+    ) -> tuple[Optional[ActorContext], Optional[Response]]:
+        req_id = request_id or self._resolve_request_id(request)
+        try:
+            self.token_verifier.verify_bearer_token(
+                request.headers.get("Authorization")
+            )
+        except GatewayAuthError as exc:
+            return None, Response(
+                {
+                    "detail": str(exc),
+                    "error_code": "gateway_auth_failed",
+                    "retryable": False,
+                    "request_id": req_id,
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
+            )
+
+        try:
+            actor = resolve_actor_and_verify_csrf(
+                request,
+                developer_api_key=self.developer_api_key,
+                enforce_csrf_on_session=enforce_csrf,
+            )
+        except CSRFVerificationError as exc:
+            return None, Response(
+                {
+                    "detail": str(exc),
+                    "error_code": "csrf_failed",
+                    "retryable": False,
+                    "request_id": req_id,
+                },
+                status=status.HTTP_403_FORBIDDEN,
+                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
+            )
+
+        return actor, None
+
+    def _dispatch_operation(
+        self,
+        request: Request,
+        *,
+        operation: str,
+        path_params: Optional[dict[str, str]] = None,
+    ) -> Response:
+        req_id = self._resolve_request_id(request)
+        actor, err_resp = self._authenticate_gateway_and_actor(
+            request, request_id=req_id
+        )
+        if err_resp is not None or actor is None:
+            return err_resp  # type: ignore[return-value]
+
+        query_dict = {k: request.query_params.get(k, "") for k in request.query_params}
+        body_data = (
+            request.data
+            if request.method.upper() in ("POST", "PATCH", "PUT")
+            else None
+        )
+        idem_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
+
+        try:
+            stream_resp = self.stream_bridge.dispatch(
+                operation=operation,
+                method=request.method or "GET",
+                path=request.path,
+                path_params=path_params,
+                query_params=query_dict,
+                body=body_data,
+                actor=actor.to_dict(),
+                idempotency_key=idem_key,
+                request_id=req_id,
+            )
+        except AdapterStreamTimeoutError as exc:
+            resolved_id = exc.request_id or req_id
+            return Response(
+                {
+                    "detail": str(exc),
+                    "error_code": "adapter_timeout",
+                    "retryable": True,
+                    "request_id": resolved_id,
+                },
+                status=status.HTTP_504_GATEWAY_TIMEOUT,
+                headers={
+                    "X-Request-ID": resolved_id,
+                    "X-Retryable": "true",
+                    "Retry-After": "2",
+                },
+            )
+        except AdapterStreamUnavailableError as exc:
+            resolved_id = exc.request_id or req_id
+            return Response(
+                {
+                    "detail": str(exc),
+                    "error_code": "stream_broker_unavailable",
+                    "retryable": True,
+                    "request_id": resolved_id,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+                headers={
+                    "X-Request-ID": resolved_id,
+                    "X-Retryable": "true",
+                    "Retry-After": "2",
+                },
+            )
+
+        headers = {"X-Request-ID": stream_resp.request_id}
+        headers.update(stream_resp.headers)
+        if stream_resp.replayed:
+            headers["X-Idempotent-Replay"] = "true"
+        if stream_resp.status_code >= 400 and "X-Retryable" not in headers:
+            headers["X-Retryable"] = (
+                "true"
+                if stream_resp.status_code in (429, 500, 502, 503, 504)
+                else "false"
+            )
+        return Response(
+            stream_resp.body,
+            status=stream_resp.status_code,
+            headers=headers,
+        )
+
+
+# --- Session & CSRF Endpoints (Behind Gateway OIDC) ---
+
+
+class GatewayCSRFView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        _, err_resp = self._authenticate_gateway_and_actor(request, enforce_csrf=False)
+        if err_resp is not None:
+            return err_resp
+        token = issue_csrf_token(request.COOKIES.get(CSRF_COOKIE_NAME))
+        resp = Response({"csrf_token": token})
+        resp.set_cookie(
+            CSRF_COOKIE_NAME,
+            token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=False,
+            samesite="Lax",
+        )
+        return resp
+
+
+class GatewaySessionView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        actor, err_resp = self._authenticate_gateway_and_actor(
+            request, enforce_csrf=False
+        )
+        if err_resp is not None or actor is None:
+            return err_resp  # type: ignore[return-value]
+        return Response(actor.to_dict())
+
+    def post(self, request: Request) -> Response:
+        # Verify gateway OIDC token; if an active session already exists, also enforce CSRF
+        has_session = bool(request.COOKIES.get(SESSION_COOKIE_NAME))
+        actor, err_resp = self._authenticate_gateway_and_actor(
+            request, enforce_csrf=has_session
+        )
+        if err_resp is not None:
+            return err_resp
+
+        # OIDC identifies the gateway, never the subscriber named in the body.
+        if not actor or actor.auth_method != "developer_key":
+            return Response({"detail": "Trusted sign-in required"}, status=status.HTTP_403_FORBIDDEN)
+
+        data = request.data if isinstance(request.data, dict) else {}
+        uid = str(data.get("user_id") or "").strip()
+        email = str(data.get("email") or "").strip().lower()
+        user = (
+            self.user_repo.get_user(uid)
+            if uid
+            else (self.user_repo.get_user_by_email(email) if email else None)
+        )
+        if user is None:
+            return Response(
+                {"detail": "Valid existing user_id or email is required to sign in"},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        is_staff = data.get("is_staff") is True
+        cookie_val = dump_session_cookie(
+            user_id=user["id"], email=user["email"], is_staff=is_staff
+        )
+        csrf_token = issue_csrf_token(request.COOKIES.get(CSRF_COOKIE_NAME))
+        resp = Response(
+            {
+                "authenticated": True,
+                "user_id": user["id"],
+                "email": user["email"],
+                "is_staff": is_staff,
+                "csrf_token": csrf_token,
+            }
+        )
+        resp.set_cookie(
+            SESSION_COOKIE_NAME,
+            cookie_val,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=True,
+            samesite="Lax",
+        )
+        resp.set_cookie(
+            CSRF_COOKIE_NAME,
+            csrf_token,
+            max_age=SESSION_MAX_AGE_SECONDS,
+            httponly=False,
+            samesite="Lax",
+        )
+        return resp
+
+    def delete(self, request: Request) -> Response:
+        _, err_resp = self._authenticate_gateway_and_actor(request, enforce_csrf=True)
+        if err_resp is not None:
+            return err_resp
+        resp = Response({"authenticated": False, "logged_out": True})
+        resp.delete_cookie(SESSION_COOKIE_NAME)
+        return resp
+
+
+# --- Queued Resource Views Bridging to Redis Streams ---
+
+
+class GatewayHealthView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="health")
+
+
+class GatewayCrawlPlanView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="crawl_plan")
+
+
+class GatewayUserListCreateView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="users_list")
+
+    def post(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="users_create")
+
+
+class GatewayUserDetailView(BaseGatewayAdapterView):
+    def get(self, request: Request, user_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="users_get", path_params={"user_id": user_id}
+        )
+
+    def patch(self, request: Request, user_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="users_update", path_params={"user_id": user_id}
+        )
+
+    def delete(self, request: Request, user_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="users_delete", path_params={"user_id": user_id}
+        )
+
+
+class GatewayCompanyListCreateView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="companies_list")
+
+    def post(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="companies_create")
+
+
+class GatewayCompanyDetailView(BaseGatewayAdapterView):
+    def get(self, request: Request, company_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="companies_get", path_params={"company_id": company_id}
+        )
+
+    def patch(self, request: Request, company_id: str) -> Response:
+        return self._dispatch_operation(
+            request,
+            operation="companies_update",
+            path_params={"company_id": company_id},
+        )
+
+    def delete(self, request: Request, company_id: str) -> Response:
+        return self._dispatch_operation(
+            request,
+            operation="companies_delete",
+            path_params={"company_id": company_id},
+        )
+
+
+class GatewaySubscriptionListCreateView(BaseGatewayAdapterView):
+    def get(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="subscriptions_list")
+
+    def post(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="subscriptions_create")
+
+
+class GatewaySubscriptionDetailView(BaseGatewayAdapterView):
+    def get(self, request: Request, subscription_id: str) -> Response:
+        return self._dispatch_operation(
+            request,
+            operation="subscriptions_get",
+            path_params={"subscription_id": subscription_id},
+        )
+
+    def patch(self, request: Request, subscription_id: str) -> Response:
+        return self._dispatch_operation(
+            request,
+            operation="subscriptions_update",
+            path_params={"subscription_id": subscription_id},
+        )
+
+    def delete(self, request: Request, subscription_id: str) -> Response:
+        return self._dispatch_operation(
+            request,
+            operation="subscriptions_delete",
+            path_params={"subscription_id": subscription_id},
+        )
