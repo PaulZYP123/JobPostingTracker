@@ -6,7 +6,7 @@
 2. Refactor API endpoints Code from FastAPI/Uvicorn to Django
 3. Migrate the application data to PostgreSQL on Google Cloud SQL
 4. Configure Redis Streams for backend handlers and scale the Cloud Tasks workers
-5. Implement manual and automatic Company Discovery with user confirmation
+5. Implement the backend Agent Service
 6. Add a Workday flow to the Crawling Service's outsourcing path
 7. Align the Crawling Service with the Career Site database and reconcile inactive postings
 8. Build one digest per user on odd hours from active, matching jobs
@@ -41,7 +41,8 @@ The tables show what the prototype already supports and what remains for the [V5
 | API Gateway | Planned. | Deploy Google Cloud API Gateway and configure OpenAPI routes to the authenticated Django HTTPS backend. |
 | Django HTTP adapter | Planned. | Verify the gateway's identity, then bridge queued operations to Redis and return the matching worker result. |
 | Scheduler and queues | The Python scheduler queues crawl and digest tasks through Cloud Tasks, with daily and hourly modes. | Use Redis Streams between the Django adapter and backend workers. Use Cloud Tasks for even-hour crawls and odd-hour digests. Tune worker concurrency and retries. |
-| Company discovery | Planned. | Start discovery from Add New. Verify a manual URL or use Agent A to propose one for Agent B to verify. Ask the user to confirm before reusing or creating a career-site record and saving the selection. |
+| Agent Service | Planned. | Expose two backend API endpoints, one for Agent A and one for Agent B. Both agents use the same server-side LLM API key. |
+| Company discovery | Planned. | Start discovery from Add New. Use the Agent Service to propose or verify a careers URL. Ask the user to confirm before reusing or creating a career-site record and saving the selection. |
 | Crawling | Fetches known career sites through supported ATS adapters and page parsers, and saves structured jobs. | Queue sites from the Career Site database. Add Workday support, skip reprocessing known URLs, and reconcile inactive postings after a complete crawl. |
 | Emailing | Builds digests from subscriptions and job keywords, supports Resend and SMTP, and records successful delivery. | Configure and verify the business sender. Match active jobs by company, title, and location. Use the last notification time as the cutoff, include all matches on the first send, and update the timestamp after successful delivery. Fix the digest query's 500-listing cutoff before index tuning. |
 

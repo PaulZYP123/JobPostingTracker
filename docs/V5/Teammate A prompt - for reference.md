@@ -50,17 +50,17 @@ Use these examples with the [V5 To Do list](ToDo.md) and [V5 architecture](archi
 - Confirm Cloud Tasks reaches its authenticated crawl and digest endpoints. Check that unauthorized requests are rejected.
 - Enqueue a representative crawl batch and observe queue delay, throughput, and retry behavior. Force one retry and confirm the worker does not duplicate its side effects.
 
-## 5. Implement the Company Discovery Service
+## 5. Implement the backend Agent Service
 
 **Example prompt**
 
-> Start discovery when the user selects Add New. Accept a company name and URL for manual discovery. In automatic mode, use Agent A to propose a URL. Use Agent B to verify both paths. Return a hint if verification fails. If verification passes, look for an existing career site and return the company name, URL, and location if known for confirmation. After confirmation, reuse or create the career-site record and save the user's selection through CRUD.
+> Add two backend API endpoints, one for each agent. Agent A's endpoint takes a company name and proposes a careers URL. Agent B's endpoint takes a company name and a candidate URL and checks whether it is the company's job-posting site. Both agents use the same LLM API key from server-side configuration. Validate inputs and return structured results or errors. Keep the key out of responses and logs.
 
 **Example checking steps**
 
-- Verify both manual and automatic paths. Confirm a failed verification returns a hint and saves no selection.
-- Test a typo that matches another real company. Reject the result and confirm no new career site or subscription is saved.
-- Confirm one existing site and one new site. Verify reuse for the existing site and one record for the new site, even if confirmation is retried.
+- Call Agent A's endpoint with a company name and check that it returns a proposed careers URL.
+- Call Agent B's endpoint with a company name and URL. Check that the response reports whether the site was verified.
+- Use a fake LLM client to check that both endpoints use the same configured API key. Check how each endpoint handles missing inputs and provider errors.
 
 ## 6. Add Workday support to the outsourced crawler
 
