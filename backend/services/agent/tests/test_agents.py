@@ -34,6 +34,7 @@ def reply(result, retrieved=None):
 def configuration(monkeypatch, caplog, capsys):
     monkeypatch.setenv("GEMINI_API_KEY", KEY)
     monkeypatch.setenv("GEMINI_MODEL", "test-model")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     caplog.set_level(logging.DEBUG)
     yield
     captured = capsys.readouterr()
@@ -145,3 +146,31 @@ def test_safe_errors(monkeypatch, path, body, failure, status, code):
     result = client_for(handle).post("/agents/" + path, json=body)
     assert result.status_code == status and result.json()["error"]["code"] == code
     assert KEY not in result.text
+
+
+def test_openai_provider_fallback_propose_and_verify(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", KEY)
+    monkeypatch.setenv("OPENAI_AGENT_MODEL", "gpt-4o-mini")
+    calls = []
+
+    def handle(request):
+        calls.append(request)
+        if str(request.url) == URL:
+            return httpx.Response(
+                200,
+                text="<html><head><title>Acme Careers</title></head><body>Open roles at Acme</body></html>",
+            )
+        assert request.headers["authorization"] == f"Bearer {KEY}"
+        assert str(request.url) == "https://api.openai.com/v1/responses"
+        body = json.loads(request.content)
+        if body.get("tools"):
+            return httpx.Response(200, json={"output_text": json.dumps({"career_url": URL})})
+        return httpx.Response(200, json={"output_text": json.dumps({"verified": True})})
+
+    client = client_for(handle)
+    proposed = client.post("/agents/propose", json={"company_name": "Acme"})
+    assert proposed.status_code == 200 and proposed.json() == {"career_url": URL}
+    verified = client.post("/agents/verify", json=CHECK)
+    assert verified.status_code == 200 and verified.json() == {"verified": True, "hint": None}
+    assert len(calls) == 3

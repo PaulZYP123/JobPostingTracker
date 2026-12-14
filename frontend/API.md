@@ -1,16 +1,20 @@
 # Frontend integration
 
-The frontend host proxies /api/ to the Django CRUD service on jobalerts-vm. The default UI uses only GET /api/v1/companies?active_only=true and adds q for search. Responses are arrays with id, name, career_url and is_active. Vite forwards only company list GETs to the local Nginx listener.
+The frontend host proxies same-origin `/api/` traffic over HTTPS through Google Cloud API Gateway (`frontend/nginx/jobalerts-frontend.conf`) to the Django HTTP adapter (`/gateway/api/v1/*`) on `jobalerts-vm`. Google Cloud API Gateway authenticates to Django with its service-account OIDC ID token. Keep service credentials out of browser code.
 
-## Account integration
+During local development, Vite (`frontend/vite.config.js`) proxies `/api` to `VITE_DEV_PROXY_TARGET` (default `http://127.0.0.1`).
 
-Set VITE_GATEWAY_BASE_URL to a same-origin gateway prefix such as /gateway/api/v1 only when a trusted proxy routes it through API Gateway and a verified login flow establishes the Django session. The current frontend Nginx configuration lacks this route. Direct requests to Django gateway views require gateway service authentication. Keep service credentials out of browser code.
+## Account and authentication integration
 
-The adapter reads GET /auth/session and uses authenticated, user_id and email. Django accepts an existing email or user ID at POST /auth/session. This alone does not verify identity. The UI relies on an externally established session and does not offer an email-only login.
+By default, the frontend targets same-origin `/api/v1` (overridable via `VITE_GATEWAY_BASE_URL`; set to `""` only for browse-only catalog mode). Configure the public Google OAuth client ID in `VITE_GOOGLE_OAUTH_CLIENT_ID` (matching `GOOGLE_OAUTH_CLIENT_ID` on the Django CRUD/gateway service).
 
-- GET /subscriptions filters by user_id and active_only with the maximum limit of 500. There is no offset in the inspected handler. Subscription id identifies the relationship, company_id identifies the card.
-- POST /subscriptions sends user_id and company_id with default job preferences. DELETE /subscriptions/{id} removes the relationship. DELETE /auth/session logs out.
-- Before writes, GET /auth/csrf sets the cookie and supplies csrf_token for X-CSRFToken. The adapter checks the session again and sends same-origin cookies.
-- Django handles resource operations through Redis Streams and returns the operation response directly. The browser never connects to Redis, crawlers or notification workers.
+- **Session inspection:** `GET /api/v1/auth/session` returns `{ authenticated, user_id, email, is_staff, auth_method }` backed by Django's `AuthenticationMiddleware` and PostgreSQL-backed `django_session` table.
+- **Google OAuth sign-in / sign-up:** The UI fetches `GET /api/v1/auth/csrf` to receive `{ csrf_token, nonce }` and the `csrftoken` cookie, renders the Google Identity Services button bound to `nonce`, and posts `{ credential }` to `POST /api/v1/auth/session` with `X-CSRFToken`. Django verifies the Google ID token via `auth_backends.GoogleBackend`, links/creates the subscriber profile and Django user atomically, and issues an `HttpOnly`, `Secure`, `SameSite=Lax` `jobalerts_session` cookie.
+- **Sign-out:** `DELETE /api/v1/auth/session` with `X-CSRFToken` calls Django `logout()`, revoking the server-side session row and clearing session and CSRF cookies.
 
-Company management is restricted for subscribers. No subscriber discovery task routes or Google login redirect were present in the inspected gateway URL configuration. These controls remain demo-only.
+## Subscriptions, search, and company discovery
+
+- **Company search:** `GET /api/v1/companies?active_only=true&q=...` runs with a 200 ms debounce and returns `{ id, name, career_url, is_active }`.
+- **Subscriptions:** `GET /api/v1/subscriptions?active_only=true&limit=500&user_id=...` is filtered to the signed-in user on the server. `POST /api/v1/subscriptions` and `DELETE /api/v1/subscriptions/{id}` require the Django session cookie, `X-CSRFToken`, and a per-action UUIDv4 `X-Idempotency-Key` (reused across retries on retryable `500`/`503`/`504`/`409 idempotency_in_progress`).
+- **Company discovery:** Authenticated subscribers submit manual or automatic discovery tasks via `POST /api/v1/discovery/tasks`, poll `GET /api/v1/discovery/tasks/{task_id}`, and confirm verified matches via `POST /api/v1/discovery/tasks/{task_id}/confirm` to reuse or create the career site and subscribe atomically.
+- Django routes resource and discovery operations through Redis Request/Response Streams and returns the correlated worker response over HTTP. The browser never connects directly to Redis, crawlers, or notification workers. Staff manage company records and auth users via Django Admin (`/admin/`) or privileged developer credentials.

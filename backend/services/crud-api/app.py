@@ -30,10 +30,21 @@ for entry in (str(REPO_ROOT), str(CRUD_API_DIR)):
 load_dotenv(REPO_ROOT / ".env")
 
 
-def _ensure_django_setup() -> None:
+def _ensure_django_setup(user_config: Optional[MySQLConfig] = None) -> None:
+    if user_config is not None and not apps.ready:
+        os.environ["DJANGO_AUTH_DATABASE"] = user_config.database
     os.environ.setdefault("DJANGO_SETTINGS_MODULE", "settings")
     if not apps.ready:
         django.setup()
+    if user_config is not None:
+        from django.conf import settings
+        from django.db import connections
+
+        default_db = connections.databases.get("default")
+        if default_db is not None and default_db.get("NAME") != user_config.database:
+            connections["default"].close()
+            default_db["NAME"] = user_config.database
+            settings.DATABASES["default"]["NAME"] = user_config.database
 
 
 class ScopedDjangoWSGIApp(WSGIHandler):
@@ -47,15 +58,18 @@ class ScopedDjangoWSGIApp(WSGIHandler):
         sub_repo: SubscriptionRepository,
         stream_worker: Any = None,
         stream_bridge: Any = None,
+        discovery_workflow: Any = None,
     ) -> None:
         super().__init__()
         self.urlconf = urlconf_module
         self._stream_worker = stream_worker
+        self._discovery_workflow = discovery_workflow
         self.state = SimpleNamespace(
             user_repo=user_repo,
             sub_repo=sub_repo,
             stream_worker=stream_worker,
             stream_bridge=stream_bridge,
+            discovery_workflow=discovery_workflow,
         )
 
     def resolve_request(self, request: Any) -> Any:
@@ -65,6 +79,8 @@ class ScopedDjangoWSGIApp(WSGIHandler):
     def close(self) -> None:
         if self._stream_worker is not None:
             self._stream_worker.stop()
+        if self._discovery_workflow is not None:
+            self._discovery_workflow.close()
 
 
 def create_app(
@@ -78,9 +94,11 @@ def create_app(
     gateway_deadline_seconds: Optional[float] = None,
     developer_api_key: Optional[str] = None,
     operation_hook: Optional[Callable[[Any], None]] = None,
+    agent_client: Any = None,
 ) -> ScopedDjangoWSGIApp:
     """Create a Django REST Framework WSGI application with V5 Gateway Adapter + Redis Streams."""
-    _ensure_django_setup()
+    _ensure_django_setup(user_config=user_config)
+    from discovery import DiscoveryWorkflow
     from gateway_auth import GoogleOIDCTokenVerifier
     from gateway_views import build_stream_operation_handler
     from redis_streams import (
@@ -95,6 +113,14 @@ def create_app(
 
     resolved_transport = stream_transport or InMemoryStreamTransport()
     resolved_verifier = token_verifier or GoogleOIDCTokenVerifier()
+    discovery_workflow = DiscoveryWorkflow(
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        agent_client=agent_client,
+        redis_client=getattr(resolved_transport, "client", None),
+    )
+    atexit.register(discovery_workflow.close)
+
     bridge = RedisStreamBridge(
         transport=resolved_transport,
         wait_timeout_seconds=wait_timeout_seconds,
@@ -107,6 +133,7 @@ def create_app(
         wait_timeout_seconds=bridge.wait_timeout_seconds,
         gateway_deadline_seconds=bridge.gateway_deadline_seconds,
         operation_hook=operation_hook,
+        discovery_workflow=discovery_workflow,
     )
 
     worker = None
@@ -127,6 +154,7 @@ def create_app(
         token_verifier=resolved_verifier,
         stream_bridge=bridge,
         developer_api_key=developer_api_key,
+        discovery_workflow=discovery_workflow,
     )
 
     return ScopedDjangoWSGIApp(
@@ -135,6 +163,7 @@ def create_app(
         sub_repo=sub_repo,
         stream_worker=worker,
         stream_bridge=bridge,
+        discovery_workflow=discovery_workflow,
     )
 
 

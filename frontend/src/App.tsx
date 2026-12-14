@@ -9,16 +9,18 @@ import {
   Compass,
   X,
 } from "lucide-react";
-import { api, demo, preview } from "./services";
+import { api, demo, gatewayEnabled, googleClientId, preview } from "./services";
 import { Expired, type Company, type User, type Task } from "./services/types";
 import { Card } from "./components/Card";
 import { Add } from "./components/Add";
 import { Dialog } from "./components/Dialog";
+import { GoogleSignIn } from "./components/GoogleSignIn";
 import { useSearch } from "./hooks/useSearch";
 type Intent = "search" | "add" | "refresh" | "collapse" | Company | null;
 const pendingKey = (user: User) =>
   "jpt.task." + (demo ? "demo." : "api.") + user.id;
 export default function App() {
+  const canSignIn = demo || gatewayEnabled;
   const [user, setUser] = useState<User | null>(null),
     [mine, setMine] = useState(preview.mine),
     [others, setOthers] = useState(preview.others);
@@ -58,18 +60,21 @@ export default function App() {
     const id = setTimeout(() => setNotice(""), 3000);
     return () => clearTimeout(id);
   }, [notice]);
-  async function perform(label: string, operation: () => Promise<void>) {
-    setBusy(label);
-    setError("");
-    try {
-      await operation();
-    } catch (e) {
-      if (e instanceof Expired) expire(e);
-      else setError((e as Error).message);
-    } finally {
-      setBusy("");
-    }
-  }
+  const perform = useCallback(
+    async (label: string, operation: () => Promise<void>) => {
+      setBusy(label);
+      setError("");
+      try {
+        await operation();
+      } catch (e) {
+        if (e instanceof Expired) expire(e);
+        else setError((e as Error).message);
+      } finally {
+        setBusy("");
+      }
+    },
+    [expire],
+  );
   const load = useCallback(async () => {
     const current = await api.current();
     if (!current) {
@@ -84,16 +89,31 @@ export default function App() {
     setOthers(companies);
     setLogin(false);
     const saved = sessionStorage.getItem(pendingKey(current));
-    if (demo && saved) {
+    if (saved) {
       setResume(JSON.parse(saved));
       add(true);
     }
   }, [expire]);
   useEffect(() => {
     void perform("load", load);
-    // Run the session bootstrap once.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [load]);
+  }, [load, perform]);
+  const getAuthChallenge = useCallback(async () => {
+    if (!api.authChallenge)
+      throw Error("Authentication challenge is unavailable.");
+    return api.authChallenge();
+  }, []);
+  const handleGoogleCredential = useCallback(
+    async (credential: string) => {
+      await perform("login", async () => {
+        await api.google(credential);
+        await load();
+      });
+    },
+    [load, perform],
+  );
+  const handleLoginError = useCallback((message: string) => {
+    setError(message);
+  }, []);
   function saved(c: Company) {
     setMine((list) => [c, ...list.filter((x) => x.id !== c.id)]);
     setOthers((list) => list.filter((x) => x.id !== c.id));
@@ -146,7 +166,7 @@ export default function App() {
         key={c.id}
         c={c}
         active={active}
-        browseOnly={!demo && !user}
+        browseOnly={!canSignIn && !user}
         busy={busy}
         change={() => act(c)}
       />
@@ -200,6 +220,7 @@ export default function App() {
                       perform("logout", async () => {
                         await api.logout();
                         expire();
+                        if (!demo) setOthers(await api.discover());
                       })
                     }
                   >
@@ -208,7 +229,7 @@ export default function App() {
                 </aside>
               )}
             </div>
-          ) : demo ? (
+          ) : canSignIn ? (
             <button
               disabled={!!busy}
               className="primary"
@@ -223,9 +244,9 @@ export default function App() {
       </header>
       <main className="wrap">
         <section className="hero">
-          <h1>{user || demo ? "Track companies" : "Explore companies"}</h1>
+          <h1>{user || canSignIn ? "Track companies" : "Explore companies"}</h1>
           <p>
-            {user || demo
+            {user || canSignIn
               ? "Get email alerts when companies you follow post new jobs."
               : "Browse live career pages. Email subscriptions require a connected account."}
           </p>
@@ -281,7 +302,7 @@ export default function App() {
                   ) : (
                     "No matching companies"
                   )}
-                  {demo && (
+                  {canSignIn && (
                     <button onClick={() => act("add")}>
                       <Plus /> Add New Company
                     </button>
@@ -289,7 +310,7 @@ export default function App() {
                 </aside>
               )}
             </div>
-            {demo && (
+            {canSignIn && (
               <button
                 disabled={!!busy}
                 className="primary"
@@ -301,7 +322,7 @@ export default function App() {
             )}
           </div>
         </section>
-        {(!login || !demo) && alert}
+        {!login && alert}
         {busy === "load" ? (
           <p role="status">Loading companies…</p>
         ) : (
@@ -355,7 +376,7 @@ export default function App() {
           {notice}
         </div>
       )}
-      {login && demo && (
+      {login && canSignIn && (
         <Dialog
           title="Sign in to JobPostingTracker"
           locked={!!busy}
@@ -365,25 +386,40 @@ export default function App() {
             setError("");
           }}
         >
-          {demo && (
+          {demo ? (
             <p>
               Simulated Google sign-in. This demo uses a local profile and sends
               no email.
             </p>
+          ) : (
+            <p>
+              Sign in with your Google account to follow companies and manage
+              job alerts.
+            </p>
           )}
           {error && <p role="alert">{error}</p>}
-          <button
-            className="primary"
-            disabled={!!busy}
-            onClick={() =>
-              perform("login", async () => {
-                await api.google();
-                await load();
-              })
-            }
-          >
-            Continue with Google{demo ? " (mock)" : ""}
-          </button>
+          {demo ? (
+            <button
+              className="primary"
+              disabled={!!busy}
+              onClick={() =>
+                perform("login", async () => {
+                  await api.google();
+                  await load();
+                })
+              }
+            >
+              Continue with Google (mock)
+            </button>
+          ) : (
+            <GoogleSignIn
+              clientId={googleClientId}
+              busy={!!busy}
+              getChallenge={getAuthChallenge}
+              onCredential={handleGoogleCredential}
+              onError={handleLoginError}
+            />
+          )}
         </Dialog>
       )}
       {user && adding && (

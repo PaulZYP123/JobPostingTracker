@@ -1,18 +1,24 @@
 import type { Service, Stage } from "./types";
 export const demo = import.meta.env.VITE_API_MODE === "mock";
+const gatewayBase =
+  import.meta.env.VITE_GATEWAY_BASE_URL === undefined
+    ? "/api/v1"
+    : import.meta.env.VITE_GATEWAY_BASE_URL;
+export const googleClientId = (
+  import.meta.env.VITE_GOOGLE_OAUTH_CLIENT_ID ?? ""
+).trim();
+export const gatewayEnabled = !demo && Boolean(gatewayBase);
 const fixtures = demo ? await import("./mock") : null;
 export const api: Service =
   fixtures?.mock ??
-  (await import("./backend")).createBackend(
-    import.meta.env.VITE_GATEWAY_BASE_URL,
-  );
+  (await import("./backend")).createBackend(gatewayBase, googleClientId);
 export const preview = fixtures?.preview ?? { mine: [], others: [] };
 export async function watch(
   id: string,
   signal: AbortSignal,
   update: (s: Stage) => void,
 ) {
-  const deadline = Date.now() + 12000;
+  const deadline = Date.now() + 25000;
   while (!signal.aborted) {
     const state = await api.status(id);
     signal.throwIfAborted();

@@ -38,3 +38,14 @@ CREATE TABLE IF NOT EXISTS notification_digest_jobs (
         FOREIGN KEY (digest_id) REFERENCES notification_digests(id)
         ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS auth_google_identities (
+    subject_hash CHAR(64) PRIMARY KEY,
+    user_id VARCHAR(64) NOT NULL UNIQUE,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS auth_google_logins (
+    credential_hash CHAR(64) PRIMARY KEY,
+    expires_at BIGINT NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

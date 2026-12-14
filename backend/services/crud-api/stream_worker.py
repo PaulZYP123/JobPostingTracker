@@ -34,6 +34,7 @@ def main() -> None:
 
     from databases.subscriptions.repository import SubscriptionRepository
     from databases.users.repository import UserRepository
+    from discovery import DiscoveryWorkflow
     from gateway_views import build_stream_operation_handler
     from redis_streams import (
         AdapterStreamWorker,
@@ -46,6 +47,11 @@ def main() -> None:
 
     user_repo = UserRepository()
     sub_repo = SubscriptionRepository()
+    discovery_workflow = DiscoveryWorkflow(
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        redis_client=transport.client,
+    )
     wait_s, deadline_s = resolve_adapter_wait_timeout()
     handler = build_stream_operation_handler(
         user_repo=user_repo,
@@ -53,6 +59,7 @@ def main() -> None:
         stream_backend_name=transport.backend_name,
         wait_timeout_seconds=wait_s,
         gateway_deadline_seconds=deadline_s,
+        discovery_workflow=discovery_workflow,
     )
 
     max_workers = int(os.getenv("ADAPTER_WORKER_THREADS", "4"))

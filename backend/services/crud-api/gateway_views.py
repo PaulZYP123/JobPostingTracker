@@ -6,6 +6,8 @@ import time
 import uuid
 from typing import Any, Callable, Optional
 
+from django.contrib.auth import authenticate, login, logout
+from django.conf import settings
 from rest_framework import status
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -22,16 +24,19 @@ from databases.subscriptions.repository import (
 from databases.users.repository import DuplicateUserError, UserRepository
 from services.crawler.utils import slugify_company
 
+import browser_auth
+from discovery import DiscoveryWorkflow
 from gateway_auth import (
-    CSRF_COOKIE_NAME,
-    SESSION_COOKIE_NAME,
-    SESSION_MAX_AGE_SECONDS,
     ActorContext,
+    CSRFAPIException,
     CSRFVerificationError,
+    DjangoSessionAuthentication,
+    GatewayAuthAPIException,
     GatewayAuthError,
     GatewayTokenVerifier,
-    dump_session_cookie,
-    issue_csrf_token,
+    browser_actor,
+    csrf_token,
+    verify_csrf,
     resolve_actor_and_verify_csrf,
 )
 from redis_streams import (
@@ -101,6 +106,7 @@ def build_stream_operation_handler(
     wait_timeout_seconds: Optional[float] = None,
     gateway_deadline_seconds: Optional[float] = None,
     operation_hook: Optional[Callable[[StreamOperationRequest], None]] = None,
+    discovery_workflow: Optional[DiscoveryWorkflow] = None,
 ) -> Callable[[StreamOperationRequest], tuple[int, Any]]:
     """Build the backend worker handler executing queued CRUD operations from Redis Streams."""
     effective_wait, effective_deadline = resolve_adapter_wait_timeout(
@@ -407,13 +413,37 @@ def build_stream_operation_handler(
             sub_repo.delete_subscription(sid)
             return status.HTTP_200_OK, {"deleted": True, "subscription_id": sid}
 
+        # --- Company Discovery ---
+        if op in ("discovery_create", "discovery_get", "discovery_confirm"):
+            if discovery_workflow is None:
+                return status.HTTP_503_SERVICE_UNAVAILABLE, {
+                    "detail": "Company discovery service is unavailable"
+                }
+            if op == "discovery_create":
+                return discovery_workflow.submit_task(
+                    user_id=actor_uid,
+                    name=body.get("name") or body.get("company_name"),
+                    url=body.get("url") or body.get("career_url") or body.get("candidate_url"),
+                )
+            task_id = p["task_id"]
+            if op == "discovery_get":
+                return discovery_workflow.get_task_response(
+                    task_id, actor_uid=actor_uid, is_staff=is_staff
+                )
+            return discovery_workflow.confirm_task(
+                task_id, actor_uid=actor_uid, is_staff=is_staff
+            )
+
         return status.HTTP_400_BAD_REQUEST, {"detail": f"Unknown operation: {op}"}
 
     return _handle
 
 
 class BaseGatewayAdapterView(APIView):
-    """Base DRF view verifying API Gateway OIDC ID tokens, sessions, CSRF, and bridging to Redis."""
+    """Base DRF view verifying API Gateway OIDC ID tokens, Django sessions, CSRF, and bridging to Redis."""
+
+    authentication_classes = [DjangoSessionAuthentication]
+    browser_only_auth: bool = False
 
     user_repo: UserRepository = None  # type: ignore[assignment]
     sub_repo: SubscriptionRepository = None  # type: ignore[assignment]
@@ -422,37 +452,65 @@ class BaseGatewayAdapterView(APIView):
     developer_api_key: Optional[str] = None
 
     def _resolve_request_id(self, request: Request) -> str:
-        return (request.headers.get("X-Request-ID") or "").strip() or f"req_{uuid.uuid4().hex}"
+        existing = getattr(request, "_gateway_request_id", None)
+        if existing:
+            return existing
+        req_id = (request.headers.get("X-Request-ID") or "").strip() or f"req_{uuid.uuid4().hex}"
+        request._gateway_request_id = req_id
+        return req_id
+
+    def initial(self, request: Request, *args: Any, **kwargs: Any) -> None:
+        req_id = self._resolve_request_id(request)
+        if self.token_verifier is not None:
+            try:
+                self.token_verifier.verify_bearer_token(
+                    request.headers.get("Authorization")
+                )
+            except GatewayAuthError as exc:
+                raise GatewayAuthAPIException(str(exc), request_id=req_id) from exc
+        super().initial(request, *args, **kwargs)
+
+    def handle_exception(self, exc: Exception) -> Response:
+        if isinstance(exc, GatewayAuthAPIException):
+            return Response(
+                {
+                    "detail": str(exc.detail),
+                    "error_code": "gateway_auth_failed",
+                    "retryable": False,
+                    "request_id": exc.request_id,
+                },
+                status=status.HTTP_401_UNAUTHORIZED,
+                headers={"X-Request-ID": exc.request_id, "X-Retryable": "false"},
+            )
+        if isinstance(exc, CSRFAPIException):
+            req_id = exc.request_id or f"req_{uuid.uuid4().hex}"
+            return Response(
+                {
+                    "detail": str(exc.detail),
+                    "error_code": "csrf_failed",
+                    "retryable": False,
+                    "request_id": req_id,
+                },
+                status=status.HTTP_403_FORBIDDEN,
+                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
+            )
+        return super().handle_exception(exc)
 
     def _authenticate_gateway_and_actor(
         self,
         request: Request,
         *,
-        enforce_csrf: bool = True,
+        browser_only: bool = False,
         request_id: Optional[str] = None,
     ) -> tuple[Optional[ActorContext], Optional[Response]]:
         req_id = request_id or self._resolve_request_id(request)
         try:
-            self.token_verifier.verify_bearer_token(
-                request.headers.get("Authorization")
-            )
-        except GatewayAuthError as exc:
-            return None, Response(
-                {
-                    "detail": str(exc),
-                    "error_code": "gateway_auth_failed",
-                    "retryable": False,
-                    "request_id": req_id,
-                },
-                status=status.HTTP_401_UNAUTHORIZED,
-                headers={"X-Request-ID": req_id, "X-Retryable": "false"},
-            )
-
-        try:
-            actor = resolve_actor_and_verify_csrf(
-                request,
-                developer_api_key=self.developer_api_key,
-                enforce_csrf_on_session=enforce_csrf,
+            actor = (
+                browser_actor(request, self.user_repo)
+                if browser_only
+                else resolve_actor_and_verify_csrf(
+                    request, user_repo=self.user_repo, developer_api_key=self.developer_api_key
+                )
             )
         except CSRFVerificationError as exc:
             return None, Response(
@@ -537,6 +595,8 @@ class BaseGatewayAdapterView(APIView):
 
         headers = {"X-Request-ID": stream_resp.request_id}
         headers.update(stream_resp.headers)
+        if actor.authenticated:
+            headers["Cache-Control"] = "no-store"
         if stream_resp.replayed:
             headers["X-Idempotent-Replay"] = "true"
         if stream_resp.status_code >= 400 and "X-Retryable" not in headers:
@@ -555,96 +615,73 @@ class BaseGatewayAdapterView(APIView):
 # --- Session & CSRF Endpoints (Behind Gateway OIDC) ---
 
 
-class GatewayCSRFView(BaseGatewayAdapterView):
-    def get(self, request: Request) -> Response:
-        _, err_resp = self._authenticate_gateway_and_actor(request, enforce_csrf=False)
-        if err_resp is not None:
-            return err_resp
-        token = issue_csrf_token(request.COOKIES.get(CSRF_COOKIE_NAME))
-        resp = Response({"csrf_token": token})
-        resp.set_cookie(
-            CSRF_COOKIE_NAME,
-            token,
-            max_age=SESSION_MAX_AGE_SECONDS,
-            httponly=False,
-            samesite="Lax",
-        )
-        return resp
+class AuthView(BaseGatewayAdapterView):
+    browser_only_auth = True
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        response = super().finalize_response(request, response, *args, **kwargs)
+        response["Cache-Control"] = "no-store"
+        return response
 
 
-class GatewaySessionView(BaseGatewayAdapterView):
+class GatewayCSRFView(AuthView):
     def get(self, request: Request) -> Response:
-        actor, err_resp = self._authenticate_gateway_and_actor(
-            request, enforce_csrf=False
-        )
-        if err_resp is not None or actor is None:
-            return err_resp  # type: ignore[return-value]
-        return Response(actor.to_dict())
+        _, error = self._authenticate_gateway_and_actor(request, browser_only=True)
+        if error is not None:
+            return error
+        token = csrf_token(request)
+        return Response({"csrf_token": token, "nonce": browser_auth.digest(token)})
+
+
+class GatewaySessionView(AuthView):
+    def get(self, request: Request) -> Response:
+        actor, error = self._authenticate_gateway_and_actor(request, browser_only=True)
+        return error if error is not None else Response(actor.to_dict())
 
     def post(self, request: Request) -> Response:
-        # Verify gateway OIDC token; if an active session already exists, also enforce CSRF
-        has_session = bool(request.COOKIES.get(SESSION_COOKIE_NAME))
-        actor, err_resp = self._authenticate_gateway_and_actor(
-            request, enforce_csrf=has_session
-        )
-        if err_resp is not None:
-            return err_resp
-
-        # OIDC identifies the gateway, never the subscriber named in the body.
-        if not actor or actor.auth_method != "developer_key":
-            return Response({"detail": "Trusted sign-in required"}, status=status.HTTP_403_FORBIDDEN)
+        _, error = self._authenticate_gateway_and_actor(request, browser_only=True)
+        if error is not None:
+            return error
+        try:
+            verify_csrf(request)
+        except CSRFVerificationError as exc:
+            return Response({"detail": str(exc), "error_code": "csrf_failed"}, status=403)
 
         data = request.data if isinstance(request.data, dict) else {}
-        uid = str(data.get("user_id") or "").strip()
-        email = str(data.get("email") or "").strip().lower()
-        user = (
-            self.user_repo.get_user(uid)
-            if uid
-            else (self.user_repo.get_user_by_email(email) if email else None)
-        )
-        if user is None:
-            return Response(
-                {"detail": "Valid existing user_id or email is required to sign in"},
-                status=status.HTTP_404_NOT_FOUND,
+        try:
+            user = authenticate(
+                request._request,
+                credential=data.get("credential"),
+                csrf=request.headers.get("X-CSRFToken"),
+                user_repo=self.user_repo,
             )
+        except browser_auth.InvalidLogin:
+            user = None
+        except browser_auth.LoginUnavailable:
+            return Response({"detail": "Google sign-in is temporarily unavailable"}, status=503)
+        if user is None:
+            return Response({"detail": "Google sign-in rejected"}, status=403)
 
-        is_staff = data.get("is_staff") is True
-        cookie_val = dump_session_cookie(
-            user_id=user["id"], email=user["email"], is_staff=is_staff
-        )
-        csrf_token = issue_csrf_token(request.COOKIES.get(CSRF_COOKIE_NAME))
-        resp = Response(
-            {
-                "authenticated": True,
-                "user_id": user["id"],
-                "email": user["email"],
-                "is_staff": is_staff,
-                "csrf_token": csrf_token,
-            }
-        )
-        resp.set_cookie(
-            SESSION_COOKIE_NAME,
-            cookie_val,
-            max_age=SESSION_MAX_AGE_SECONDS,
-            httponly=True,
-            samesite="Lax",
-        )
-        resp.set_cookie(
-            CSRF_COOKIE_NAME,
-            csrf_token,
-            max_age=SESSION_MAX_AGE_SECONDS,
-            httponly=False,
-            samesite="Lax",
-        )
-        return resp
+        request._request.session.flush()
+        login(request._request, user)
+        request.user = user
+        actor = browser_actor(request, self.user_repo)
+        return Response({**actor.to_dict(), "csrf_token": csrf_token(request)})
 
     def delete(self, request: Request) -> Response:
-        _, err_resp = self._authenticate_gateway_and_actor(request, enforce_csrf=True)
-        if err_resp is not None:
-            return err_resp
-        resp = Response({"authenticated": False, "logged_out": True})
-        resp.delete_cookie(SESSION_COOKIE_NAME)
-        return resp
+        _, error = self._authenticate_gateway_and_actor(request, browser_only=True)
+        if error is not None:
+            return error
+        try:
+            verify_csrf(request)
+        except CSRFVerificationError as exc:
+            return Response({"detail": str(exc), "error_code": "csrf_failed"}, status=403)
+
+        logout(request._request)
+        response = Response({"authenticated": False, "logged_out": True})
+        response.delete_cookie(settings.SESSION_COOKIE_NAME, samesite=settings.SESSION_COOKIE_SAMESITE)
+        response.delete_cookie(settings.CSRF_COOKIE_NAME, samesite=settings.CSRF_COOKIE_SAMESITE)
+        return response
 
 
 # --- Queued Resource Views Bridging to Redis Streams ---
@@ -742,4 +779,23 @@ class GatewaySubscriptionDetailView(BaseGatewayAdapterView):
             request,
             operation="subscriptions_delete",
             path_params={"subscription_id": subscription_id},
+        )
+
+
+class GatewayDiscoveryTaskListCreateView(BaseGatewayAdapterView):
+    def post(self, request: Request) -> Response:
+        return self._dispatch_operation(request, operation="discovery_create")
+
+
+class GatewayDiscoveryTaskDetailView(BaseGatewayAdapterView):
+    def get(self, request: Request, task_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="discovery_get", path_params={"task_id": task_id}
+        )
+
+
+class GatewayDiscoveryTaskConfirmView(BaseGatewayAdapterView):
+    def post(self, request: Request, task_id: str) -> Response:
+        return self._dispatch_operation(
+            request, operation="discovery_confirm", path_params={"task_id": task_id}
         )

@@ -3,11 +3,16 @@ export type Candidate = { name: string; url: string; location?: string };
 export type Company = Candidate & { id: string };
 export type Task = { id: string; name: string; url?: string };
 export type Review = Candidate & { existingId?: string };
+export type AuthChallenge = { csrfToken: string; nonce: string };
 export type Stage =
-  "Queued" | "Processing" | "Awaiting confirmation" | "Completed";
+  | "Queued"
+  | "Processing"
+  | "Awaiting confirmation"
+  | "Completed";
 export interface Service {
   current(): Promise<User | null>;
-  google(): Promise<void>;
+  authChallenge?(): Promise<AuthChallenge>;
+  google(credential?: string): Promise<void>;
   logout(): Promise<void>;
   subscriptions(): Promise<Company[]>;
   discover(): Promise<Company[]>;

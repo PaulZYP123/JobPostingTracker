@@ -1,33 +1,41 @@
-"""URL pattern builder for the Django REST Framework CRUD API and V5 Gateway Adapter."""
+"""URL pattern builder for the Django REST Framework CRUD API, Django Admin, and V5 Gateway Adapter."""
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Union
 
-from django.urls import URLPattern, re_path
+from django.contrib import admin
+from django.urls import URLPattern, URLResolver, path, re_path
 
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 
+from discovery import DiscoveryWorkflow
 from gateway_auth import GatewayTokenVerifier
 from gateway_views import (
-    build_stream_operation_handler,
     GatewayCSRFView,
     GatewayCompanyDetailView,
     GatewayCompanyListCreateView,
     GatewayCrawlPlanView,
+    GatewayDiscoveryTaskConfirmView,
+    GatewayDiscoveryTaskDetailView,
+    GatewayDiscoveryTaskListCreateView,
     GatewayHealthView,
     GatewaySessionView,
     GatewaySubscriptionDetailView,
     GatewaySubscriptionListCreateView,
     GatewayUserDetailView,
     GatewayUserListCreateView,
+    build_stream_operation_handler,
 )
 from redis_streams import RedisStreamBridge
 from views import (
     CompanyDetailView,
     CompanyListCreateView,
     CrawlPlanView,
+    DiscoveryTaskConfirmView,
+    DiscoveryTaskDetailView,
+    DiscoveryTaskListCreateView,
     HealthView,
     SubscriptionDetailView,
     SubscriptionListCreateView,
@@ -43,12 +51,16 @@ def build_urlpatterns(
     token_verifier: Optional[GatewayTokenVerifier] = None,
     stream_bridge: Optional[RedisStreamBridge] = None,
     developer_api_key: Optional[str] = None,
-) -> list[URLPattern]:
-    """Build Django URL patterns for direct CRUD routes and protected /gateway/* adapter routes."""
+    discovery_workflow: Optional[DiscoveryWorkflow] = None,
+) -> list[Union[URLPattern, URLResolver]]:
+    """Build Django URL patterns for Django Admin, direct CRUD routes, and protected /gateway/* routes."""
     deps = {"user_repo": user_repo, "sub_repo": sub_repo}
     health_view = HealthView.as_view(**deps)
     deps["handler"] = build_stream_operation_handler(
-        user_repo=user_repo, sub_repo=sub_repo, stream_backend_name="direct"
+        user_repo=user_repo,
+        sub_repo=sub_repo,
+        stream_backend_name="direct",
+        discovery_workflow=discovery_workflow,
     )
     deps["developer_api_key"] = developer_api_key
     users_view = UserListCreateView.as_view(**deps)
@@ -58,8 +70,13 @@ def build_urlpatterns(
     subs_view = SubscriptionListCreateView.as_view(**deps)
     sub_detail_view = SubscriptionDetailView.as_view(**deps)
     crawl_plan_view = CrawlPlanView.as_view(**deps)
+    discovery_create_view = DiscoveryTaskListCreateView.as_view(**deps)
+    discovery_detail_view = DiscoveryTaskDetailView.as_view(**deps)
+    discovery_confirm_view = DiscoveryTaskConfirmView.as_view(**deps)
 
-    patterns: list[URLPattern] = []
+    patterns: list[Union[URLPattern, URLResolver]] = [
+        path("admin/", admin.site.urls),
+    ]
     for prefix in ("", "api/v1/"):
         patterns.extend(
             [
@@ -76,6 +93,15 @@ def build_urlpatterns(
                     sub_detail_view,
                 ),
                 re_path(rf"^{prefix}crawl-plan/?$", crawl_plan_view),
+                re_path(rf"^{prefix}discovery/tasks/?$", discovery_create_view),
+                re_path(
+                    rf"^{prefix}discovery/tasks/(?P<task_id>[^/]+)/?$",
+                    discovery_detail_view,
+                ),
+                re_path(
+                    rf"^{prefix}discovery/tasks/(?P<task_id>[^/]+)/confirm/?$",
+                    discovery_confirm_view,
+                ),
             ]
         )
 
@@ -97,6 +123,9 @@ def build_urlpatterns(
         gw_company_detail = GatewayCompanyDetailView.as_view(**gw_deps)
         gw_subs = GatewaySubscriptionListCreateView.as_view(**gw_deps)
         gw_sub_detail = GatewaySubscriptionDetailView.as_view(**gw_deps)
+        gw_discovery_create = GatewayDiscoveryTaskListCreateView.as_view(**gw_deps)
+        gw_discovery_detail = GatewayDiscoveryTaskDetailView.as_view(**gw_deps)
+        gw_discovery_confirm = GatewayDiscoveryTaskConfirmView.as_view(**gw_deps)
 
         for gw_prefix in ("gateway/", "gateway/api/v1/"):
             patterns.extend(
@@ -118,6 +147,15 @@ def build_urlpatterns(
                     re_path(
                         rf"^{gw_prefix}subscriptions/(?P<subscription_id>[^/]+)/?$",
                         gw_sub_detail,
+                    ),
+                    re_path(rf"^{gw_prefix}discovery/tasks/?$", gw_discovery_create),
+                    re_path(
+                        rf"^{gw_prefix}discovery/tasks/(?P<task_id>[^/]+)/?$",
+                        gw_discovery_detail,
+                    ),
+                    re_path(
+                        rf"^{gw_prefix}discovery/tasks/(?P<task_id>[^/]+)/confirm/?$",
+                        gw_discovery_confirm,
                     ),
                 ]
             )

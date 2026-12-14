@@ -96,6 +96,8 @@ class UserRepository:
         """Delete all rows (intended for isolated test databases)."""
         with self._connect() as conn:
             with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_google_logins")
+                cur.execute("DELETE FROM auth_google_identities")
                 cur.execute("DELETE FROM notification_digest_jobs")
                 cur.execute("DELETE FROM notification_digests")
                 cur.execute("DELETE FROM users")

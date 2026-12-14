@@ -34,14 +34,17 @@ test("catalog mode only reads active companies and encodes searches", async (t) 
   await assert.rejects(api.subscribe("abc"), /unavailable/);
 });
 
-test("gateway scopes lists, checks session and CSRF, deletes by subscription ID", async (t) => {
-  const api = createBackend("/gateway/api/v1");
+test("gateway scopes lists, checks session, CSRF, idempotency, deletes by subscription ID", async (t) => {
+  const api = createBackend("/gateway/api/v1", "test-client-id");
   let uid = "u1";
   const writes = [];
+  const idemKeys = [];
   t.mock.method(globalThis, "fetch", async (url, init) => {
     const path = url.pathname.replace("/gateway/api/v1", "");
     if (init.method) {
       assert.equal(init.headers["X-CSRFToken"], "token");
+      assert.ok(init.headers["X-Idempotency-Key"]);
+      idemKeys.push(init.headers["X-Idempotency-Key"]);
       writes.push([init.method, path]);
       if (init.body)
         assert.deepEqual(JSON.parse(init.body), {
@@ -56,7 +59,8 @@ test("gateway scopes lists, checks session and CSRF, deletes by subscription ID"
         user_id: uid,
         email: "a@example.org",
       });
-    if (path === "/auth/csrf") return Response.json({ csrf_token: "token" });
+    if (path === "/auth/csrf")
+      return Response.json({ csrf_token: "token", nonce: "nonce-1" });
     if (path === "/companies") return Response.json([company]);
     assert.equal(url.searchParams.get("user_id"), uid);
     return Response.json([subscription, { ...subscription, user_id: "other" }]);
@@ -73,4 +77,97 @@ test("gateway scopes lists, checks session and CSRF, deletes by subscription ID"
     ["DELETE", "/subscriptions/sub-2"],
     ["POST", "/subscriptions"],
   ]);
+  assert.notEqual(idemKeys[0], idemKeys[1]);
+});
+
+test("google sign-in, retryable write idempotency, and discovery workflow", async (t) => {
+  const api = createBackend("/api/v1", "google-client-id");
+  let authed = false;
+  let postAttempts = 0;
+  const seenKeys = [];
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    const path = url.pathname.replace("/api/v1", "");
+    if (path === "/auth/csrf")
+      return Response.json({ csrf_token: "csrf-1", nonce: "nonce-1" });
+    if (path === "/auth/session" && init.method === "POST") {
+      assert.equal(init.headers["X-CSRFToken"], "csrf-1");
+      assert.deepEqual(JSON.parse(init.body), { credential: "google-id-jwt" });
+      authed = true;
+      return Response.json({
+        authenticated: true,
+        user_id: "u1",
+        email: "user@example.org",
+      });
+    }
+    if (path === "/auth/session" && !init.method) {
+      return Response.json(
+        authed
+          ? { authenticated: true, user_id: "u1", email: "user@example.org" }
+          : { authenticated: false, user_id: null, email: null },
+      );
+    }
+    if (path === "/discovery/tasks" && init.method === "POST") {
+      seenKeys.push(init.headers["X-Idempotency-Key"]);
+      postAttempts += 1;
+      if (postAttempts === 1) {
+        return new Response(
+          JSON.stringify({
+            detail: "Redis unavailable",
+            error_code: "stream_broker_unavailable",
+            retryable: true,
+          }),
+          {
+            status: 503,
+            headers: {
+              "content-type": "application/json",
+              "X-Retryable": "true",
+              "Retry-After": "0",
+            },
+          },
+        );
+      }
+      return Response.json(
+        { id: "disc_1", name: "Northwind", status: "Queued" },
+        { status: 202 },
+      );
+    }
+    if (path === "/discovery/tasks/disc_1" && !init.method) {
+      return Response.json({
+        id: "disc_1",
+        name: "Northwind",
+        status: "Awaiting confirmation",
+        review: {
+          name: "Northwind",
+          url: "https://northwind.example.org/careers",
+          existing_id: null,
+        },
+      });
+    }
+    if (path === "/discovery/tasks/disc_1/confirm" && init.method === "POST") {
+      return Response.json({
+        id: "northwind",
+        name: "Northwind",
+        career_url: "https://northwind.example.org/careers",
+        is_active: true,
+      });
+    }
+    if (path === "/subscriptions") return Response.json([]);
+    throw Error("Unexpected path: " + path);
+  });
+
+  const challenge = await api.authChallenge();
+  assert.deepEqual(challenge, { csrfToken: "csrf-1", nonce: "nonce-1" });
+  await api.google("google-id-jwt");
+  assert.equal((await api.current())?.id, "u1");
+
+  const task = await api.submit("Northwind");
+  assert.equal(task.id, "disc_1");
+  assert.equal(postAttempts, 2);
+  assert.equal(seenKeys[0], seenKeys[1]);
+
+  assert.equal(await api.status("disc_1"), "Awaiting confirmation");
+  const review = await api.result("disc_1");
+  assert.equal(review.url, "https://northwind.example.org/careers");
+  const confirmed = await api.confirm("disc_1");
+  assert.equal(confirmed.id, "northwind");
 });

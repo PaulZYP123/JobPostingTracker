@@ -1,22 +1,21 @@
-"""Gateway OIDC ID-token verification, Django signed session/CSRF, and permissions."""
+"""Gateway OIDC ID-token verification, Django database session/CSRF, and DRF authentication."""
 
 from __future__ import annotations
 
 import hmac
 import os
-import secrets
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol
 
-from django.core import signing
+from django.middleware.csrf import get_token
+from rest_framework.authentication import CSRFCheck, SessionAuthentication
+from rest_framework.exceptions import APIException, PermissionDenied
 from rest_framework.request import Request
 
+from browser_auth import get_google_profile
 
-SESSION_COOKIE_NAME = "jobalerts_session"
-CSRF_COOKIE_NAME = "csrftoken"
-SESSION_SALT = "jobalerts.v5.session"
-SESSION_MAX_AGE_SECONDS = 86400 * 7
-UNSAFE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 class GatewayAuthError(PermissionError):
@@ -25,6 +24,24 @@ class GatewayAuthError(PermissionError):
 
 class CSRFVerificationError(PermissionError):
     """Raised when a state-changing browser session request fails CSRF checks."""
+
+
+class GatewayAuthAPIException(APIException):
+    status_code = 401
+    default_code = "gateway_auth_failed"
+
+    def __init__(self, detail: str, *, request_id: str) -> None:
+        super().__init__(detail=detail)
+        self.request_id = request_id
+
+
+class CSRFAPIException(APIException):
+    status_code = 403
+    default_code = "csrf_failed"
+
+    def __init__(self, detail: str, *, request_id: str = "") -> None:
+        super().__init__(detail=detail)
+        self.request_id = request_id
 
 
 class GatewayTokenVerifier(Protocol):
@@ -126,94 +143,99 @@ class ActorContext:
         }
 
 
-def issue_csrf_token(existing: Optional[str] = None) -> str:
-    if existing and len(existing) >= 32:
-        return existing
-    return secrets.token_urlsafe(32)
+class DjangoSessionAuthentication(SessionAuthentication):
+    """DRF SessionAuthentication that preserves Django's session user and structured CSRF errors."""
+
+    def authenticate(self, request: Request):
+        user = getattr(request._request, "user", None)
+        if not user or not getattr(user, "is_authenticated", False) or not getattr(user, "is_active", False):
+            return None
+        # Allow developer-key callers to bypass browser CSRF checks if a stale cookie is present.
+        view = getattr(request, "parser_context", {}).get("view")
+        if view is not None and not getattr(view, "browser_only_auth", False):
+            dev_key = getattr(view, "developer_api_key", None)
+            if matches_developer_key(request, developer_api_key=dev_key):
+                return None
+        try:
+            self.enforce_csrf(request)
+        except PermissionDenied as exc:
+            req_id = getattr(request, "_gateway_request_id", "") or (
+                request.headers.get("X-Request-ID") or ""
+            ).strip()
+            raise CSRFAPIException(str(exc), request_id=req_id) from exc
+        return (user, None)
 
 
-def dump_session_cookie(*, user_id: str, email: str, is_staff: bool) -> str:
-    payload = {
-        "user_id": user_id,
-        "email": email,
-        "is_staff": bool(is_staff),
-    }
-    return signing.dumps(payload, salt=SESSION_SALT)
+def csrf_token(request: Request) -> str:
+    return get_token(request._request)
 
 
-def load_session_cookie(raw_cookie: Optional[str]) -> Optional[dict[str, Any]]:
-    if not raw_cookie:
-        return None
-    try:
-        data = signing.loads(
-            raw_cookie,
-            salt=SESSION_SALT,
-            max_age=SESSION_MAX_AGE_SECONDS,
-        )
-        if isinstance(data, dict) and data.get("user_id"):
-            return data
-    except signing.BadSignature:
-        return None
-    return None
+def verify_csrf(request: Request) -> None:
+    # DRF APIView bypasses Django's default view check to support non-cookie clients.
+    check = CSRFCheck(lambda req: None)
+    check.process_request(request._request)
+    reason = check.process_view(request._request, None, (), {})
+    if reason:
+        raise CSRFVerificationError(f"CSRF verification failed: {reason}")
 
 
-def resolve_actor_and_verify_csrf(
-    request: Request,
-    *,
-    developer_api_key: Optional[str] = None,
-    enforce_csrf_on_session: bool = True,
-) -> ActorContext:
-    """Resolve user/staff identity from Django signed session cookie or developer key, and enforce CSRF."""
+def matches_developer_key(
+    request: Request, *, developer_api_key: Optional[str] = None
+) -> bool:
     configured_dev_key = (
         developer_api_key
         if developer_api_key is not None
         else os.getenv("GATEWAY_DEVELOPER_API_KEY", "").strip()
     )
+    if not configured_dev_key:
+        return False
+    header_dev = (request.headers.get("X-Developer-Key") or "").strip()
+    fwd_auth = (request.headers.get("X-Forwarded-Authorization") or "").strip()
+    fwd_token = fwd_auth.split(" ", 1)[1].strip() if fwd_auth.lower().startswith("bearer ") else ""
+    return bool(
+        (header_dev and hmac.compare_digest(header_dev, configured_dev_key))
+        or (fwd_token and hmac.compare_digest(fwd_token, configured_dev_key))
+    )
 
-    # 1. Developer CLI credential (X-Developer-Key or X-Forwarded-Authorization: Bearer <key>)
-    if configured_dev_key:
-        header_dev = (request.headers.get("X-Developer-Key") or "").strip()
-        fwd_auth = (request.headers.get("X-Forwarded-Authorization") or "").strip()
-        if fwd_auth.lower().startswith("bearer "):
-            fwd_token = fwd_auth.split(" ", 1)[1].strip()
-        else:
-            fwd_token = ""
-        if (header_dev and hmac.compare_digest(header_dev, configured_dev_key)) or (
-            fwd_token and hmac.compare_digest(fwd_token, configured_dev_key)
-        ):
-            return ActorContext(
-                authenticated=True,
-                user_id="staff_developer",
-                email="developer@jobtracker.fit",
-                is_staff=True,
-                auth_method="developer_key",
-            )
 
-    # 2. Same-origin Django signed session cookie + CSRF validation
-    raw_session = request.COOKIES.get(SESSION_COOKIE_NAME)
-    session_data = load_session_cookie(raw_session)
-    if session_data is not None:
-        if enforce_csrf_on_session and request.method.upper() in UNSAFE_METHODS:
-            csrf_cookie = (request.COOKIES.get(CSRF_COOKIE_NAME) or "").strip()
-            csrf_header = (
-                request.headers.get("X-CSRFToken")
-                or request.headers.get("X-Csrf-Token")
-                or ""
-            ).strip()
-            if (
-                not csrf_cookie
-                or not csrf_header
-                or not hmac.compare_digest(csrf_cookie, csrf_header)
-            ):
-                raise CSRFVerificationError(
-                    "CSRF verification failed: missing or mismatched X-CSRFToken header"
-                )
+def browser_actor(request: Request, user_repo) -> ActorContext:
+    user = getattr(request._request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        user = getattr(request, "user", None)
+    if user is None or not getattr(user, "is_authenticated", False):
+        return ActorContext()
+    username = user.get_username()
+    if not username.startswith("google_"):
+        return ActorContext()
+    profile = get_google_profile(user_repo, username.removeprefix("google_"))
+    if profile is None:
+        return ActorContext()
+    return ActorContext(
+        authenticated=True,
+        user_id=profile["id"],
+        email=profile["email"],
+        is_staff=bool(user.is_staff),
+        auth_method="django_session",
+    )
+
+
+def resolve_actor_and_verify_csrf(
+    request: Request,
+    *,
+    user_repo,
+    developer_api_key: Optional[str] = None,
+) -> ActorContext:
+    """Resolve a developer credential or a Django browser session with CSRF."""
+    if matches_developer_key(request, developer_api_key=developer_api_key):
         return ActorContext(
             authenticated=True,
-            user_id=str(session_data["user_id"]),
-            email=str(session_data.get("email") or ""),
-            is_staff=bool(session_data.get("is_staff")),
-            auth_method="django_session",
+            user_id="staff_developer",
+            email="developer@jobtracker.fit",
+            is_staff=True,
+            auth_method="developer_key",
         )
 
-    return ActorContext()
+    actor = browser_actor(request, user_repo)
+    if actor.authenticated and request.method not in SAFE_METHODS:
+        verify_csrf(request)
+    return actor

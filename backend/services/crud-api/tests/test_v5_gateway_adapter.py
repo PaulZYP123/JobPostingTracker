@@ -96,18 +96,30 @@ def gateway_env():
         stream_transport=transport,
         developer_api_key=DEV_API_KEY,
     )
+    from django.conf import settings
+    from django.contrib.auth import get_user_model
+    from django.contrib.sessions.models import Session
+    from django.core.management import call_command
+
+    assert settings.DATABASES["default"]["NAME"] == user_cfg.database
+    call_command("migrate", verbosity=0)
+    Session.objects.all().delete()
+    get_user_model().objects.all().delete()
     app.state.user_repo.reset_tables()
     app.state.sub_repo.reset_tables()
 
     with httpx.Client(
         transport=httpx.WSGITransport(app=app),
-        base_url="http://testserver",
+        base_url="https://testserver",
+        headers={"Origin": "https://testserver"},
     ) as client:
         yield client, app, transport
 
     app.close()
     if hasattr(transport, "clear_namespace"):
         transport.clear_namespace()
+    Session.objects.all().delete()
+    get_user_model().objects.all().delete()
     app.state.user_repo.reset_tables()
     app.state.sub_repo.reset_tables()
 
@@ -139,9 +151,44 @@ def test_gateway_rejects_unauthenticated_or_forged_oidc_tokens(gateway_env) -> N
     assert ok.headers.get("X-Request-ID")
 
 
-def test_django_session_csrf_and_subscriber_vs_staff_permissions(gateway_env) -> None:
+def _sign_in_google(
+    client: httpx.Client,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    sub: str,
+    email: str,
+) -> dict[str, Any]:
+    import browser_auth
+    import time
+    import uuid
+
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "browser-client")
+    challenge = client.get("/gateway/api/v1/auth/csrf", headers=_gw_headers()).json()
+    claims = {
+        "sub": sub,
+        "email": email,
+        "email_verified": True,
+        "nonce": challenge["nonce"],
+        "exp": int(time.time()) + 3600,
+    }
+    monkeypatch.setattr(
+        browser_auth.id_token,
+        "verify_oauth2_token",
+        lambda token, transport, audience: claims,
+    )
+    login = client.post(
+        "/gateway/api/v1/auth/session",
+        headers=_gw_headers(**{"X-CSRFToken": challenge["csrf_token"]}),
+        json={"credential": uuid.uuid4().hex},
+    )
+    assert login.status_code == 200
+    return login.json()
+
+
+def test_django_session_csrf_and_subscriber_vs_staff_permissions(
+    gateway_env, monkeypatch
+) -> None:
     client, app, _ = gateway_env
-    app.state.user_repo.create_user(user_id="usr_alice", email="alice@example.com")
     app.state.user_repo.create_user(user_id="usr_bob", email="bob@example.com")
 
     # Developer creates two companies via X-Developer-Key
@@ -174,15 +221,13 @@ def test_django_session_csrf_and_subscriber_vs_staff_permissions(gateway_env) ->
         assert catalog == [{"id": "google", "name": "Google", "is_active": True,
                             "career_url": "https://careers.google.com/jobs"}]
 
-    # Alice signs in -> receives HttpOnly jobalerts_session cookie + csrftoken cookie
-    login = client.post(
-        "/gateway/api/v1/auth/session",
-        headers=_gw_headers(**{"X-Developer-Key": DEV_API_KEY}),
-        json={"user_id": "usr_alice"},
+    # Alice signs in via Django GoogleBackend -> receives HttpOnly jobalerts_session cookie + csrftoken
+    login_data = _sign_in_google(
+        client, monkeypatch, sub="google-sub-alice", email="alice@example.com"
     )
-    assert login.status_code == 200
-    csrf_token = login.json()["csrf_token"]
-    assert login.json()["is_staff"] is False
+    alice_uid = login_data["user_id"]
+    csrf_token = login_data["csrf_token"]
+    assert login_data["is_staff"] is False
 
     # State-changing request with session cookie WITHOUT X-CSRFToken -> 403 Forbidden
     no_csrf = client.post(
@@ -191,6 +236,7 @@ def test_django_session_csrf_and_subscriber_vs_staff_permissions(gateway_env) ->
         json={"company_id": "google", "target_jobs": ["SWE"]},
     )
     assert no_csrf.status_code == 403
+    assert no_csrf.json()["error_code"] == "csrf_failed"
 
     # Non-staff subscriber cannot create/modify companies even with valid CSRF -> 403
     comp_forbidden = client.post(
@@ -208,21 +254,21 @@ def test_django_session_csrf_and_subscriber_vs_staff_permissions(gateway_env) ->
     )
     assert impersonate.status_code == 403
 
-    # Subscriber creates own subscription (server assigns ownership usr_alice automatically)
+    # Subscriber creates own subscription (server assigns ownership automatically)
     alice_sub = client.post(
         "/gateway/api/v1/subscriptions",
         headers=_gw_headers(**{"X-CSRFToken": csrf_token}),
         json={"company_id": "google", "target_jobs": ["SWE"]},
     )
     assert alice_sub.status_code == 201
-    assert alice_sub.json()["user_id"] == "usr_alice"
+    assert alice_sub.json()["user_id"] == alice_uid
 
     # Listing subscriptions as Alice only returns Alice's records (even if ?user_id=usr_bob passed!)
     listed = client.get(
         "/gateway/api/v1/subscriptions?user_id=usr_bob", headers=_gw_headers()
     )
     assert listed.status_code == 200
-    assert [s["user_id"] for s in listed.json()] == ["usr_alice"]
+    assert [s["user_id"] for s in listed.json()] == [alice_uid]
 
     headers = _gw_headers(**{"X-CSRFToken": csrf_token})
     prefs = {"followed_company_ids": ["stripe"], "locations": ["London"], "target_titles": ["QA"]}
@@ -230,11 +276,11 @@ def test_django_session_csrf_and_subscriber_vs_staff_permissions(gateway_env) ->
         assert client.patch(prefix + "/users/usr_bob", headers=headers, json=prefs).status_code == 403
         assert client.delete(prefix + "/companies/google", headers=headers).status_code == 403
         assert client.post(prefix + "/users", headers=headers, json={}).status_code == 403
-        own = client.patch(prefix + "/users/usr_alice", headers=headers, json=prefs)
+        own = client.patch(prefix + f"/users/{alice_uid}", headers=headers, json=prefs)
         assert own.status_code == 200
         assert own.json()["followed_company_ids"] == ["google", "stripe"]
         assert own.json()["locations"] == ["London"]
-        assert [u["id"] for u in client.get(prefix + "/users", headers=headers).json()] == ["usr_alice"]
+        assert [u["id"] for u in client.get(prefix + "/users", headers=headers).json()] == [alice_uid]
 
     # Alice cannot read or delete Bob's subscription or user record -> 403
     assert (
@@ -257,7 +303,7 @@ def test_redis_streams_out_of_order_correlation_and_write_idempotency(gateway_en
 
     def _call(path: str, req_id: str) -> tuple[str, int, Any]:
         with httpx.Client(
-            transport=httpx.WSGITransport(app=app), base_url="http://testserver"
+            transport=httpx.WSGITransport(app=app), base_url="https://testserver"
         ) as c:
             r = c.get(path, headers=_gw_headers(**{"X-Request-ID": req_id}))
             return r.headers["X-Request-ID"], r.status_code, r.json()
@@ -278,7 +324,7 @@ def test_redis_streams_out_of_order_correlation_and_write_idempotency(gateway_en
 
     # Redeliver a write request with the same X-Idempotency-Key -> executes once and replays 201!
     with httpx.Client(
-        transport=httpx.WSGITransport(app=app), base_url="http://testserver"
+        transport=httpx.WSGITransport(app=app), base_url="https://testserver"
     ) as c:
         w1 = c.post(
             "/gateway/api/v1/users",
@@ -318,7 +364,7 @@ def test_adapter_wait_timeout_returns_504_before_gateway_deadline() -> None:
         gateway_deadline_seconds=30.0,
     )
     with httpx.Client(
-        transport=httpx.WSGITransport(app=app), base_url="http://testserver"
+        transport=httpx.WSGITransport(app=app), base_url="https://testserver"
     ) as client:
         res = client.get(
             "/gateway/api/v1/health",
@@ -355,7 +401,7 @@ def test_write_idempotency_conflict_concurrent_dedupe_and_broker_503(gateway_env
     # Concurrent duplicate writes with the same X-Idempotency-Key execute ONCE
     def _post_user(req_id: str, delay_ms: int) -> httpx.Response:
         with httpx.Client(
-            transport=httpx.WSGITransport(app=app), base_url="http://testserver"
+            transport=httpx.WSGITransport(app=app), base_url="https://testserver"
         ) as c:
             return c.post(
                 f"/gateway/api/v1/users?_test_delay_ms={delay_ms}",
@@ -409,7 +455,7 @@ def test_write_idempotency_conflict_concurrent_dedupe_and_broker_503(gateway_env
         start_stream_worker=False,
     )
     with httpx.Client(
-        transport=httpx.WSGITransport(app=outage_app), base_url="http://testserver"
+        transport=httpx.WSGITransport(app=outage_app), base_url="https://testserver"
     ) as outage_client:
         outage = outage_client.get(
             "/gateway/api/v1/health",
@@ -474,3 +520,197 @@ def test_xautoclaim_recovers_stalled_pending_write_at_most_once() -> None:
         assert exec_count == 1
     finally:
         worker.stop()
+
+
+def test_google_session_lifecycle(gateway_env, monkeypatch):
+    import browser_auth
+    import time
+    import uuid
+
+    client, app, _ = gateway_env
+    path = "/gateway/api/v1/auth/session"
+    monkeypatch.setenv("GOOGLE_OAUTH_CLIENT_ID", "browser-client")
+    claims = dict(sub="stable-id", email="new@example.com", email_verified=True,
+                  exp=int(time.time()) + 3600)
+
+    def verify(token, transport, audience):
+        assert audience == "browser-client"
+        return claims
+
+    monkeypatch.setattr(browser_auth.id_token, "verify_oauth2_token", verify)
+    challenge = client.get("/gateway/api/v1/auth/csrf", headers=_gw_headers()).json()
+    body = {"credential": uuid.uuid4().hex, "is_staff": True, "user_id": "spoof"}
+    headers = _gw_headers(**{"X-CSRFToken": challenge["csrf_token"]})
+    assert client.post(path, headers=_gw_headers(), json=body).status_code == 403
+    assert client.post(path, headers=headers, json=body).status_code == 403
+    claims.update(nonce=challenge["nonce"], email_verified=False)
+    assert client.post(path, headers=headers, json=body).status_code == 403
+    claims["email_verified"] = True
+    login = client.post(path, headers=headers, json=body)
+    assert login.status_code == 200
+    assert login.json()["is_staff"] is False
+    uid = login.json()["user_id"]
+    assert uid != "spoof"
+    assert "HttpOnly" in login.headers["set-cookie"]
+    assert "Secure" in login.headers["set-cookie"]
+    token = client.cookies["jobalerts_session"]
+    assert client.get(path, headers=_gw_headers()).json()["user_id"] == uid
+    assert client.delete(path, headers=_gw_headers()).status_code == 403
+    logout = _gw_headers(**{"X-CSRFToken": login.json()["csrf_token"]})
+    assert client.delete(path, headers=logout).status_code == 200
+    stolen = _gw_headers(Cookie=f"jobalerts_session={token}")
+    assert not client.get(path, headers=stolen).json()["authenticated"]
+    replay = dict(headers, Cookie="csrftoken=" + challenge["csrf_token"])
+    assert client.post(path, headers=replay, json=body).status_code == 403
+
+    body["credential"] = uuid.uuid4().hex
+    claims["sub"] = "other-google-account"
+    assert client.post(path, headers=replay, json=body).status_code == 403
+    claims["sub"] = "stable-id"
+    assert client.post(path, headers=replay, json=body).json()["user_id"] == uid
+    app.state.user_repo.update_user(uid, is_active=False)
+    assert not client.get(path, headers=_gw_headers()).json()["authenticated"]
+
+    # Pre-OAuth unlinked active user links once on verified Google login and keeps existing user_id
+    app.state.user_repo.create_user(user_id="usr_legacy", email="legacy@example.com")
+    legacy_login = _sign_in_google(
+        client, monkeypatch, sub="legacy-google-sub", email="legacy@example.com"
+    )
+    assert legacy_login["user_id"] == "usr_legacy"
+    # Once linked, a different Google account with the same email is still rejected
+    ch2 = client.get("/gateway/api/v1/auth/csrf", headers=_gw_headers()).json()
+    monkeypatch.setattr(
+        browser_auth.id_token,
+        "verify_oauth2_token",
+        lambda t, tr, audience: {
+            "sub": "attacker-google-sub",
+            "email": "legacy@example.com",
+            "email_verified": True,
+            "nonce": ch2["nonce"],
+            "exp": int(time.time()) + 3600,
+        },
+    )
+    assert (
+        client.post(
+            path,
+            headers=_gw_headers(**{"X-CSRFToken": ch2["csrf_token"]}),
+            json={"credential": uuid.uuid4().hex},
+        ).status_code
+        == 403
+    )
+
+
+def test_v5_company_discovery_gateway_workflow_and_admin(gateway_env, monkeypatch) -> None:
+    import time
+
+    client, app, _ = gateway_env
+
+    # Django Admin is mounted for staff (redirects anonymous user to login)
+    admin_res = client.get("/admin/")
+    assert admin_res.status_code == 302
+    assert "/admin/login/" in admin_res.headers.get("location", "")
+
+    # Anonymous user cannot start discovery -> 401
+    assert (
+        client.post(
+            "/gateway/api/v1/discovery/tasks",
+            headers=_gw_headers(),
+            json={"name": "Northwind"},
+        ).status_code
+        == 401
+    )
+
+    # Inject fake Agent A / Agent B into discovery workflow
+    class FakeDiscoveryAgent:
+        def propose(self, company_name: str):
+            if company_name.lower() == "unknownco":
+                return None
+            return f"https://careers.{company_name.lower().replace(' ', '')}.example.org/jobs"
+
+        def verify(self, company_name: str, candidate_url: str):
+            if "invalid" in candidate_url:
+                return False, "Try the company's official jobs page."
+            return True, None
+
+    app.state.discovery_workflow.agent_client = FakeDiscoveryAgent()
+    app.state.sub_repo.create_company(
+        company_id="acme",
+        name="Acme Corp",
+        career_url="https://careers.acme.example.org/jobs",
+    )
+
+    login_data = _sign_in_google(
+        client, monkeypatch, sub="google-sub-disc", email="disc@example.com"
+    )
+    csrf_headers = _gw_headers(**{"X-CSRFToken": login_data["csrf_token"]})
+
+    # Missing CSRF -> 403
+    assert (
+        client.post(
+            "/gateway/api/v1/discovery/tasks",
+            headers=_gw_headers(),
+            json={"name": "Northwind"},
+        ).status_code
+        == 403
+    )
+
+    def _wait_task(task_id: str) -> dict[str, Any]:
+        for _ in range(50):
+            res = client.get(f"/gateway/api/v1/discovery/tasks/{task_id}", headers=_gw_headers())
+            assert res.status_code == 200
+            data = res.json()
+            if data["status"] in ("Awaiting confirmation", "Completed", "Failed"):
+                return data
+            time.sleep(0.02)
+        raise AssertionError("Discovery task timed out")
+
+    # 1. Automatic mode -> proposes URL -> verifies -> awaits confirmation -> confirm creates & subscribes
+    sub_auto = client.post(
+        "/gateway/api/v1/discovery/tasks",
+        headers=csrf_headers,
+        json={"name": "Northwind"},
+    )
+    assert sub_auto.status_code == 202
+    task_id = sub_auto.json()["id"]
+    done = _wait_task(task_id)
+    assert done["status"] == "Awaiting confirmation"
+    assert done["review"]["name"] == "Northwind"
+    assert done["review"]["url"] == "https://careers.northwind.example.org/jobs"
+    assert done["review"]["existing_id"] is None
+
+    confirmed = client.post(
+        f"/gateway/api/v1/discovery/tasks/{task_id}/confirm",
+        headers=csrf_headers,
+    )
+    assert confirmed.status_code == 200
+    assert confirmed.json()["name"] == "Northwind"
+    subs = client.get("/gateway/api/v1/subscriptions", headers=_gw_headers()).json()
+    assert [s["company_id"] for s in subs] == [confirmed.json()["id"]]
+
+    # 2. Manual mode matching existing company reuses existing record without duplicating
+    sub_existing = client.post(
+        "/gateway/api/v1/discovery/tasks",
+        headers=csrf_headers,
+        json={"name": "  acme corp ", "url": "https://careers.acme.example.org/jobs"},
+    )
+    assert sub_existing.status_code == 202
+    done_existing = _wait_task(sub_existing.json()["id"])
+    assert done_existing["status"] == "Awaiting confirmation"
+    assert done_existing["review"]["existing_id"] == "acme"
+    conf_existing = client.post(
+        f"/gateway/api/v1/discovery/tasks/{sub_existing.json()['id']}/confirm",
+        headers=csrf_headers,
+    )
+    assert conf_existing.status_code == 200
+    assert conf_existing.json()["id"] == "acme"
+
+    # 3. Failed verification returns hint for manual retry
+    sub_fail = client.post(
+        "/gateway/api/v1/discovery/tasks",
+        headers=csrf_headers,
+        json={"name": "BadSite", "url": "https://badsite.example.org/invalid"},
+    )
+    assert sub_fail.status_code == 202
+    failed = _wait_task(sub_fail.json()["id"])
+    assert failed["status"] == "Failed"
+    assert "official jobs page" in (failed["error"] or "")

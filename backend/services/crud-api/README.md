@@ -17,12 +17,15 @@ The examples use `/api/v1`. Root aliases work too. The backend's `/gateway/api/v
 | Request | Access |
 | --- | --- |
 | GET /health, /companies, /companies/{id} | Public. Only active companies and catalog fields are visible to non-staff callers. |
+| GET /auth/csrf, GET/POST/DELETE /auth/session (under `/gateway/api/v1`) | Browser authentication via Google OAuth ID token + CSRF + nonce, backed by Django `auth_user` and `django_session` tables. |
+| POST /discovery/tasks, GET /discovery/tasks/{id}, POST /discovery/tasks/{id}/confirm | Authenticated subscribers (owner-scoped) or staff. Runs Agent A/B verification, checks Career Site DB, and creates/reuses and subscribes on confirmation. |
 | GET /users, /users/{id}, PATCH or DELETE /users/{id} | Subscribers can only see and manage their own profile. Staff can manage all profiles. |
 | POST /users, GET /crawl-plan | Staff or developer |
 | POST /companies, PATCH or DELETE /companies/{id} | Staff or developer |
 | GET or POST /subscriptions, GET, PATCH or DELETE /subscriptions/{id} | Own subscriptions or staff. Subscriber ownership is assigned on the server. |
+| /admin/ | Django Admin for staff users. |
 
-Use the developer key only from a trusted client or server. Never embed it in browser code. A trusted backend can issue a subscriber session through POST /gateway/api/v1/auth/session with the developer header after verifying identity. An email or ID alone cannot establish a session. Browser writes require the signed session cookie, CSRF cookie and matching X-CSRFToken header. This service does not implement Google sign-in.
+Use the developer key only from a trusted client or server. Never embed it in browser code. Browser sign-in uses Django's `auth_backends.GoogleBackend` and DRF `SessionAuthentication` with PostgreSQL-backed sessions (`jobalerts_session`), `CsrfViewMiddleware`, and `X-CSRFToken` enforcement. Run `PYTHONPATH=. .venv/bin/python services/crud-api/manage.py migrate` to initialize Django's auth, session, and admin tables in the Auth database (`DJANGO_AUTH_DATABASE` / `POSTGRES_USERS_DATABASE`).
 
 ## Try the API
 

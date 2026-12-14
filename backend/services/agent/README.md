@@ -4,7 +4,7 @@ This internal FastAPI service proposes and verifies careers URLs. It does not cr
 
 ## Start the server
 
-Configure `GEMINI_API_KEY` in the server environment or the ignored project `.env` file. Both agents read the same key at startup. Restart after rotation. The optional `GEMINI_MODEL` defaults to `gemini-3.1-flash-lite`. The model must support Google Search and URL context.
+Configure `GEMINI_API_KEY` (or `OPENAI_API_KEY` as OpenAI fallback) in the server environment or the ignored project `.env` file. Both agents read the same configured key at startup. Restart after rotation. Optional model overrides: `GEMINI_MODEL` (default `gemini-3.1-flash-lite`) or `OPENAI_AGENT_MODEL` / `OPENAI_MODEL` (default `gpt-4o-mini`).
 
 From the repository root, use the project's existing Python environment and dependencies.
 

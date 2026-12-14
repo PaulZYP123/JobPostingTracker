@@ -8,6 +8,7 @@ import os
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 
+from discovery import DiscoveryWorkflow
 from gateway_auth import GoogleOIDCTokenVerifier
 from gateway_views import build_stream_operation_handler
 from redis_streams import (
@@ -40,12 +41,20 @@ user_repo = UserRepository()
 sub_repo = SubscriptionRepository()
 stream_transport = _build_default_stream_transport()
 stream_bridge = RedisStreamBridge(transport=stream_transport)
+discovery_workflow = DiscoveryWorkflow(
+    user_repo=user_repo,
+    sub_repo=sub_repo,
+    redis_client=getattr(stream_transport, "client", None),
+)
+atexit.register(discovery_workflow.close)
+
 stream_handler = build_stream_operation_handler(
     user_repo=user_repo,
     sub_repo=sub_repo,
     stream_backend_name=stream_transport.backend_name,
     wait_timeout_seconds=stream_bridge.wait_timeout_seconds,
     gateway_deadline_seconds=stream_bridge.gateway_deadline_seconds,
+    discovery_workflow=discovery_workflow,
 )
 
 # Embedded consumer defaults to true for single-VM staging; set ADAPTER_EMBEDDED_WORKER=false
@@ -73,4 +82,5 @@ urlpatterns = build_urlpatterns(
     sub_repo,
     token_verifier=token_verifier,
     stream_bridge=stream_bridge,
+    discovery_workflow=discovery_workflow,
 )

@@ -298,7 +298,7 @@ paths:
   /api/v1/auth/csrf:
     get:
       operationId: getCsrfTokenV1
-      summary: Issue same-origin CSRF cookie and token
+      summary: Issue same-origin CSRF cookie, token and Google sign-in nonce
       responses:
         "200":
           description: OK
@@ -306,13 +306,13 @@ paths:
   /api/v1/auth/session:
     get:
       operationId: getSessionV1
-      summary: Inspect current signed Django session
+      summary: Inspect current server-side session
       responses:
         "200":
           description: OK
     post:
       operationId: createSessionV1
-      summary: Issue a signed session from a trusted backend with the developer key
+      summary: Exchange a verified Google ID token plus CSRF header to establish a Django session
       consumes:
         - application/json
       parameters:
@@ -321,12 +321,24 @@ paths:
           required: true
           schema:
             type: object
+            properties:
+              credential:
+                type: string
+                description: Google Identity Services ID token bound to the CSRF nonce
+        - name: X-CSRFToken
+          in: header
+          type: string
+          required: false
       responses:
+        "403":
+          description: Invalid login or CSRF verification failed
+        "503":
+          description: Google verification unavailable
         "200":
           description: OK
     delete:
       operationId: deleteSessionV1
-      summary: Clear current session cookie
+      summary: Revoke current session and clear cookies
       responses:
         "200":
           description: OK
@@ -576,6 +588,75 @@ paths:
       responses:
         "200":
           description: OK
+
+  /api/v1/discovery/tasks:
+    post:
+      operationId: createDiscoveryTaskV1
+      summary: Start manual or automatic company discovery (authenticated subscriber)
+      consumes:
+        - application/json
+      parameters:
+        - name: body
+          in: body
+          required: true
+          schema:
+            type: object
+            required: [name]
+            properties:
+              name:
+                type: string
+              url:
+                type: string
+                format: uri
+      responses:
+        "202":
+          description: Accepted
+        "401":
+          description: Authentication required
+        "403":
+          description: CSRF verification failed
+        "422":
+          description: Invalid company name or URL
+
+  /api/v1/discovery/tasks/{task_id}:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        type: string
+    get:
+      operationId: getDiscoveryTaskV1
+      summary: Check discovery task status and verification review
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: Authentication required
+        "403":
+          description: Forbidden
+        "404":
+          description: Discovery task not found
+
+  /api/v1/discovery/tasks/{task_id}/confirm:
+    parameters:
+      - name: task_id
+        in: path
+        required: true
+        type: string
+    post:
+      operationId: confirmDiscoveryTaskV1
+      summary: Confirm verified company discovery result and subscribe
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: Authentication required
+        "403":
+          description: Forbidden or CSRF verification failed
+        "404":
+          description: Discovery task not found
+        "409":
+          description: Discovery task not awaiting confirmation
 
 definitions:
   StringList:
