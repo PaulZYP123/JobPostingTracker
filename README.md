@@ -15,4 +15,5 @@ Monorepo containing both the **backend** services and **frontend** web applicati
   - `backend/scripts/` — Staging Cloud Tasks configuration & PostgreSQL pre-index benchmark scripts
   - See [backend/README.md](backend/README.md) for backend details.
 - **`frontend/`** — React + TypeScript + Vite web application (migrated from `jobalerts-frontend-vm`), including Nginx same-origin `/api/*` proxy config (`frontend/nginx/jobalerts-frontend.conf`). See [frontend/README.md](frontend/README.md) and [frontend/API.md](frontend/API.md).
+- https://34-70-78-78.sslip.io/
 - **`docs/`** — Architecture specs, migration runbooks, staging configuration, and pre-index query baselines.
