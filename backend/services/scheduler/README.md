@@ -1,7 +1,7 @@
 # Scheduler & GCP Cloud Tasks Workers (V2 Step 5)
 
 Implements Step 5 of the V2 Roadmap using **Google Cloud Tasks** for independent, durable task queues:
-- **Independent GCP Cloud Tasks Queues** (`us-central1`, staging profile in `scripts/configure_cloud_tasks_staging.sh` and `docs/v5_redis_streams_and_cloud_tasks.md`):
+- **Independent GCP Cloud Tasks Queues** (`us-central1`, staging profile in `scripts/configure_cloud_tasks_staging.sh` and `docs/V5 (second sprint)/v5_redis_streams_and_cloud_tasks.md`):
   - `jobalerts-crawl-queue` → dispatches HTTP `POST` to `/tasks/crawl` (`maxDispatchesPerSecond=1.0`, `maxConcurrentDispatches=2`, `maxAttempts=4`, backoff `10s`–`120s`, `maxDoublings=3`, `maxRetryDuration=600s`, `dispatch_deadline=300s`).
   - `jobalerts-notification-queue` → dispatches HTTP `POST` to `/tasks/notification` (`maxDispatchesPerSecond=2.0`, `maxConcurrentDispatches=3`, `maxAttempts=4`, backoff `10s`–`120s`, `maxDoublings=3`, `maxRetryDuration=600s`, `dispatch_deadline=120s`).
 - **Authentication & Deduplication**:

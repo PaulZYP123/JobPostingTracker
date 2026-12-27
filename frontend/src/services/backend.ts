@@ -197,7 +197,10 @@ export function createBackend(
   }
 
   async function syncSubscriptions(): Promise<Company[]> {
-    const uid = await session();
+    return readSubscriptions(await session());
+  }
+
+  async function readSubscriptions(uid: string): Promise<Company[]> {
     const rows = await request<Subscription[]>(
       "/subscriptions?active_only=true&limit=500&user_id=" +
         encodeURIComponent(uid),
@@ -218,6 +221,21 @@ export function createBackend(
   }
 
   return {
+    async restore(onSession) {
+      const account = this.current().then((user) => {
+        onSession(user);
+        return user ? readSubscriptions(user.id) : [];
+      });
+      // Wait for both branches so a late response cannot overwrite a retry.
+      const [subscriptions, companies] = await Promise.allSettled([account, catalog()]);
+      if (subscriptions.status === "rejected") throw subscriptions.reason;
+      if (companies.status === "rejected") throw companies.reason;
+      // The catalog may have arrived before the subscription list.
+      return {
+        mine: subscriptions.value,
+        others: companies.value.filter((c) => !following.has(c.id)),
+      };
+    },
     async current() {
       following.clear();
       actor = gateway ? await request<Actor>("/auth/session") : null;

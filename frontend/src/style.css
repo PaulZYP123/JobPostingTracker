@@ -190,6 +190,14 @@ em {
 main {
   padding-bottom: 60px;
 }
+.site-footer {
+  border-top: 1px solid #e2e7f1;
+  padding: 16px 0 24px;
+  font-size: 14px;
+}
+.site-footer a {
+  color: var(--blue);
+}
 article {
   padding: 22px 18px;
   gap: 13px;

@@ -171,3 +171,24 @@ test("google sign-in, retryable write idempotency, and discovery workflow", asyn
   const confirmed = await api.confirm("disc_1");
   assert.equal(confirmed.id, "northwind");
 });
+
+test("restore shows the account before subscriptions and filters a fast catalog", async (t) => {
+  const api = createBackend("/api/v1");
+  const paths = [];
+  const pending = Promise.withResolvers();
+  const shown = Promise.withResolvers();
+  t.mock.method(globalThis, "fetch", async (url) => {
+    paths.push(url.pathname);
+    if (url.pathname.endsWith("/companies")) return Response.json([company]);
+    if (url.pathname.endsWith("/subscriptions")) return pending.promise;
+    return Response.json({ authenticated: true, user_id: "u1", email: "a@example.org" });
+  });
+  const result = api.restore(shown.resolve);
+  assert.deepEqual(paths, ["/api/v1/auth/session", "/api/v1/companies"]);
+  assert.equal((await shown.promise).id, "u1");
+  pending.resolve(Response.json([subscription]));
+  const lists = await result;
+  assert.equal(lists.mine.length, 1);
+  assert.deepEqual(lists.others, []);
+  assert.equal(paths.length, 3);
+});

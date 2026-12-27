@@ -10,6 +10,7 @@ export type Stage =
   | "Awaiting confirmation"
   | "Completed";
 export interface Service {
+  restore?(onSession: (user: User | null) => void): Promise<{ mine: Company[]; others: Company[] }>;
   current(): Promise<User | null>;
   authChallenge?(): Promise<AuthChallenge>;
   google(credential?: string): Promise<void>;

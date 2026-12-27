@@ -1,6 +1,6 @@
 """Multi-strategy career website discovery and job extraction (V2 Step 1).
 
-Extraction priority follows docs/V2/architecture.md and docs/V2/roadmap.md:
+Extraction priority follows docs/V2 (first sprint)/architecture.md and docs/V2 (first sprint)/roadmap.md:
 1. Structured ATS APIs (Greenhouse, Lever, Ashby, SmartRecruiters, Workday) — direct or auto-discovered.
 2. Embedded Schema.org JobPosting JSON-LD (deterministic structured data).
 3. Deterministic HTML job-listing / job-detail parsing.

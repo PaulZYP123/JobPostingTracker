@@ -17,8 +17,8 @@ The next round covers custom crawler scripts, workflow optimization, and databas
 
 ## V5 documentation
 
-- [Architecture](docs/V5/architecture.md) — Workflow diagrams, services, data model, and planned tech stack.
-- [To Do](docs/V5/ToDo.md) — Teammate assignments, prototype status, and next-round work.
-- [Budget](docs/V5/Budget.md) — Prototype, launch, and next-round cost estimates.
-- [Issues](docs/V5/Issues.md) — Open design questions.
-- [Teammate A prompt reference](docs/V5/Teammate%20A%20prompt%20-%20for%20reference.md) — Example prompts and verification steps.
+- [Architecture](../docs/V5%20%28second%20sprint%29/architecture.md) — Workflow diagrams, services, data model, and planned tech stack.
+- [To Do](../docs/V5%20%28second%20sprint%29/ToDo.md) — Teammate assignments, prototype status, and next-round work.
+- [Budget](../docs/V5%20%28second%20sprint%29/Budget.md) — Prototype, launch, and next-round cost estimates.
+- [Issues](../docs/V5%20%28second%20sprint%29/Issues.md) — Open design questions.
+- [Teammate A prompt reference](../docs/V5%20%28second%20sprint%29/Teammate%20A%20prompt%20-%20for%20reference.md) — Example prompts and verification steps.

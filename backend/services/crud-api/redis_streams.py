@@ -1,6 +1,6 @@
 """Redis Request & Response Streams bridge and worker for the V5 Django HTTP Adapter.
 
-Architecture (docs/V5/architecture.md & docs/v5_redis_streams_and_cloud_tasks.md):
+Architecture (docs/V5 (second sprint)/architecture.md & docs/V5 (second sprint)/v5_redis_streams_and_cloud_tasks.md):
 - The Django HTTP adapter publishes queued operations with a `request_id` to a Redis
   request stream (`jobalerts:adapter:requests`).
 - Backend stream workers consume from a Redis consumer group (`jobalerts-adapter-workers`),

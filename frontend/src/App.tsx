@@ -76,18 +76,25 @@ export default function App() {
     [expire],
   );
   const load = useCallback(async () => {
-    const current = await api.current();
-    if (!current) {
-      expire();
-      if (!demo) setOthers(await api.discover());
-      return;
+    let current: User | null = null;
+    if (api.restore) {
+      const lists = await api.restore((account) => {
+        current = account;
+        if (!account) return expire();
+        setUser(account);
+        setLogin(false);
+      });
+      setMine(lists.mine);
+      setOthers(lists.others);
+    } else {
+      current = await api.current();
+      if (!current) return expire();
+      setUser(current);
+      setLogin(false);
+      setMine(await api.subscriptions());
+      setOthers(await api.discover());
     }
-    const subscriptions = await api.subscriptions();
-    const companies = await api.discover();
-    setUser(current);
-    setMine(subscriptions);
-    setOthers(companies);
-    setLogin(false);
+    if (!current) return;
     const saved = sessionStorage.getItem(pendingKey(current));
     if (saved) {
       setResume(JSON.parse(saved));
@@ -235,7 +242,7 @@ export default function App() {
               className="primary"
               onClick={() => act(null)}
             >
-              Sign In
+              {busy === "load" ? "Checking session…" : "Sign In"}
             </button>
           ) : (
             <small>Browse only</small>
@@ -263,7 +270,7 @@ export default function App() {
               <Search />
               <input
                 ref={input}
-                disabled={!!busy && !user}
+                disabled={busy === "load" || (!!busy && !user)}
                 readOnly={demo && !user}
                 aria-label="Search companies"
                 placeholder="Search for a company…"
