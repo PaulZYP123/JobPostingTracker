@@ -1,150 +1,152 @@
 # V6 Architecture
 
-V6 builds on the [V5 architecture](../V5%20%28second%20sprint%29/architecture.md). This document describes the proposed design. The crawler uses a versioned JSON blueprint for each career site. A blueprint tells the worker which extractor to run, how to read job fields and how to request the next page. The worker can reuse those rules on scheduled crawls without calling an LLM.
+The proposed V6 design builds on [V5](../V5%20%28second%20sprint%29/architecture.md). Users follow companies and choose which jobs they want to hear about. On even hours, crawler workers refresh the shared job catalog. On odd hours, email workers match active jobs to each subscriber’s preferences.
+
+Two decisions connect these workflows. A **blueprint** stores reusable instructions for reading one company’s career site. **Verification** determines how much of a crawl the worker can trust. Only a complete crawl can retire jobs missing from the results.
 
 ## Frontend
 
-### Angular Dashboard
+### Angular dashboard
 
-The V6 frontend is an Angular single-page application written in TypeScript. Angular Router handles navigation, Angular Material supplies dashboard controls, and Reactive Forms manage job filters and notification settings. Nginx serves the production build on Cloud Run and proxies same-origin `/api/*` requests to API Gateway.
+The Angular dashboard uses TypeScript, Angular Material and Reactive Forms. Nginx serves the app on Cloud Run and proxies same-origin `/api/*` requests to Google Cloud API Gateway. Route guards and components share a session lookup. Once the session is restored, the dashboard loads subscriptions and the company catalog in parallel.
 
-- **Dashboard loading.** Route guards and components share one session lookup. Once authenticated, load subscriptions and the company catalog in parallel. Clear session state on sign-out or authentication failure. Django enforces permissions on every request.
-- **Company search.** Use RxJS `debounceTime(200)`, `distinctUntilChanged` and `switchMap` so only the latest query updates the results. Offer discovery when a successful search returns no matches.
-- **API access.** Use Angular `HttpClient` services for subscriptions, discovery and preferences. Match Django’s CSRF cookie and header names and preserve idempotency keys across retries of the same write.
+### User flow
 
-### User Flow
+![A visitor signs in, manages subscriptions, searches for companies, edits job preferences or toggles notifications](images/User%20Flow.png)
 
-Visitors can browse the landing page. When they interact with it, the frontend prompts them to sign in or create an account. Signed-in users can select companies, review or remove subscriptions, and edit target job titles, employment types and locations. They can turn email notifications on or off without changing their subscriptions or job preferences. If search returns no match, they can [add a company](#company-discovery).
-
-![Sign-in, subscription management, company search, job preferences and the email notification toggle](images/User%20Flow.png)
+The first interaction prompts a visitor to sign in or register. Subscribers can select companies, review or remove subscriptions, and edit target titles, locations and employment types. Turning off notifications keeps those choices intact. A search with no matches opens the [company discovery](#company-discovery) path.
 
 ## Backend
 
 ### API Gateway
 
-The diagram shows the application gateway implemented by the Django HTTP adapter. The frontend sends same-origin API requests over HTTPS. The frontend proxy forwards API requests through managed Google Cloud API Gateway, which uses OpenAPI to route them to Django. Django verifies the managed gateway's service-account ID token. [Google Cloud routing](https://docs.cloud.google.com/api-gateway/docs/passing-data) · [Backend authentication](https://docs.cloud.google.com/api-gateway/docs/securing-backend-services)
+![Google Cloud API Gateway forwards requests to Django, which handles authentication or dispatches authorized business requests through Redis Streams](images/API%20Gateway.png)
 
-The browser-facing design uses Google OAuth for sign-in and sign-up. The Auth database stores login identities and sessions, and the application gateway handles sign-out. Session and authorization checks run before API routing. The current adapter uses signed session cookies, CSRF checks, and permission checks. Google user sign-in and persistent session storage are pending. [Frontend API integration](../../frontend/API.md)
+Google Cloud API Gateway routes HTTPS requests to the Django HTTP adapter. Django checks the gateway’s service identity separately from the browser session. Session middleware runs before routing.
 
-For queued operations, API routing publishes a request with an ID to the Redis request stream. Backend services work from that stream and publish results with the same ID to a separate response stream. The adapter returns the matching result over HTTP before the managed gateway's deadline. Redis stays on the backend network.
+- **Authentication requests** go directly to the [authentication workflow](#authentication).
+- **Business requests** require permission. Django returns `401` for missing authentication or `403` for denied access. For an allowed request, it sends a request ID and the authenticated actor’s context to the Redis request stream.
+- **Backend services** check record ownership, perform the operation and publish the result to the response stream. Django matches the request ID and returns the HTTP response through the gateway.
 
-![V6 application gateway with Google OAuth, an auth database, session middleware, API routing, and separate Redis request and response streams](images/API%20Gateway.png)
+### Authentication
+
+![Session restoration, Google ID token verification, account creation and sign-out](images/Authentication.png)
+
+| Action | Session behavior |
+| --- | --- |
+| Restore | Read the current session and return the associated user information. |
+| Sign in or register | Reject an invalid or expired Google ID token. For a valid token, look up the account, create it if missing, then create a session, set the cookie and return the current user. |
+| Sign out | Revoke the current session, clear the browser cookie and return the response. |
+
+Google sign-in and persistent sessions are planned for V6. The [current frontend integration](../../frontend/API.md) uses signed cookies and CSRF protection.
 
 ### CRUD
 
-As the user types a company name, the frontend waits 200 ms after the latest keystroke before searching. CRUD searches the Career Site catalog with a case-insensitive PostgreSQL `ILIKE` match and returns company names and URLs. Selecting a result sends the selection to CRUD to update the user's record. CRUD saves the selected employment types in `target_employment_type[]`. An empty list allows all employment types. CRUD stores the notification toggle as a per-user boolean, `notification_turned_on`. Authorized developers manage Career Site records through the API.
+![Company search returns name and URL pairs, while user and developer writes update separate records](images/CRUD.png)
 
-![Company search, employment type preferences, notification settings, and developer CRUD](images/CRUD.png)
+The frontend waits 200 ms after typing pauses, skips repeated queries and discards stale responses. The API uses PostgreSQL `ILIKE` to find company names and returns each name with its career URL. Selecting a result updates the signed-in user’s subscriptions. Authorized developers can maintain the shared career-site records through the API.
 
-Use shared normalization rules for company names, locations, and URLs. Apply them in CRUD when saving or searching records, in Company Discovery when checking for existing sites, in Crawling when comparing URLs, and in Emailing when matching companies and locations. Preserve display values and keep distinct companies, locations, and pages separate.
+### Company discovery
 
-### Company Discovery
+![Manual entry and automatic URL discovery converge on verification and a duplicate check before subscription](images/Company%20Discovery.png)
 
-If search finds no company, the user clicks **Add New**. In manual mode, the user enters the company name and careers URL. In automatic mode, Agent A proposes the URL. Agent B verifies that the URL is a job-posting site for the company. If verification fails, the user receives a hint and can try manual entry.
+When search finds no match, the user can choose **Add New** and supply a company name and URL or ask Agent A to find the site. Agent B checks whether the site lists jobs for that company. A failed check returns a hint and lets the user correct the URL manually.
 
-After verification, the workflow checks the Career Site database. Show the matched company name and careers URL, plus its location if known. Ask the user to confirm the match. On confirmation, reuse the existing record or create a career-site record, then save the selection through CRUD. If the user rejects it, let them correct their input or try discovery again.
-
-![Manual and automatic discovery, verification, and existing-site reuse](images/Company%20Discovery.png)
+After verification, the service checks the career-site catalog. If a record exists, it offers to reuse it. Otherwise, it creates the career-site record. The subscription then links the user to the selected company.
 
 ### Crawling
 
-At the start of each even-numbered hour in the application time zone, the scheduler reads the Career Site database and queues one initial Cloud Tasks request per company. The message carries the company name, website, `run_id` and `task_type` (`initial` or `continuation`). A continuation belongs to the same logical crawl.
+![Even-hour tasks acquire a company lock, load prior state, validate the site and choose blueprint execution or discovery](images/Crawling.png)
 
-The worker acquires the company lock, loads active jobs and previous crawl metadata, and checks site access. It executes the active blueprint or discovers a candidate if one is missing. Both paths pass their results through verification before reconciliation. The worker releases its lock after committing, deferring, or stopping a task, including on failure.
-
-![Even-hour scheduling, queue, company lock, blueprint lookup, reconciliation and lock release](images/Crawling.png)
-
-#### Crawler Modules
+Every even hour, the scheduler reads the career-site catalog and queues a task per company with its name, website, run ID and task type. The worker locks the company by name and loads active jobs and previous crawl metadata. After validating the site, it runs the active blueprint or discovers one. The worker releases the lock when processing ends, including on failure.
 
 <details>
-<summary><strong>Career Site Validation and Accessibility</strong></summary>
+<summary><strong>Career-site validation</strong></summary>
 
-Validate the URL and resolved destination before each request, including redirects. Reject unsafe destinations. Reuse the approved response and final URL for extraction. The diagram shows a three-second retry delay and a three-failure limit. Respect server rate limits and stop on access blocks or CAPTCHA challenges. If the site remains inaccessible, preserve its jobs, record the failure and set `needs_human_review`.
+![Unsafe URLs and repeated request failures preserve jobs and flag the site for review](images/Site%20Validation.png)
+
+The worker rejects an unsafe URL before sending a request. For timeouts, DNS failures, HTTP 5xx, 429, 403, 404, 410 or a CAPTCHA, it waits three seconds between attempts. After three failures, or immediately for an unsafe URL, it preserves existing jobs, flags the site for human review and stops. A successful response allows extraction to proceed.
 
 </details>
 
 <details>
-<summary><strong>Blueprint Discovery and Generation</strong></summary>
+<summary><strong>Blueprint execution</strong></summary>
 
-Company Discovery identifies the employer’s careers URL. Blueprint Discovery determines how to read listings from that URL.
+![The worker validates a stored blueprint and selects one of five extraction paths](images/Blueprint%20Execution.png)
 
-1. **Supported ATS.** Resolve the applicant tracking system (ATS) provider and board identifier. Create a blueprint from the provider template.
-2. **Recognized structured data.** Inspect the page for JobPosting JSON-LD, RSS or Atom links, embedded JSON and public API references. Choose a matching parser and record its source and field mappings.
-3. **Custom source.** Inspect the page and render JavaScript when necessary. If the browser reveals a recognized source, reuse the corresponding parser. Otherwise, give the LLM a sanitized DOM or API sample, pagination controls, the JSON schema and any prior validation errors.
-4. **Candidate validation.** Check the schema, allowed hosts and page limits. Execute the candidate once through the shared engine. Reuse the staged output for verification and reconciliation. On a structural failure, return the error to discovery. After three unsuccessful attempts, preserve existing jobs and flag the company for review.
+The worker validates the JSON schema, allowed hosts and page limits before execution. A failed validation increments `fail_count` and stops the attempt. The worker marks the blueprint failed when `fail_count > 3`.
 
-![Saved blueprint execution and discovery paths for ATS, structured and custom sources, including validation and repair](images/Blueprint%20Execution%20and%20Discovery.png)
-
-</details>
-
-<details>
-<summary><strong>Blueprint Execution</strong></summary>
-
-The trusted worker interprets `blueprint_json`. A model can propose configuration, but the worker controls requests, parsing and persistence.
-
-| Blueprint type | How the worker collects jobs |
+| Blueprint type | How the worker reads the site |
 | --- | --- |
-| `ats_api` | Resolve the stored tenant or board ID and use the provider adapter to request a page of listings. |
-| `json_ld`, `feed`, `embedded_json` | Read recognized JobPosting objects, RSS or Atom entries, or a known embedded job array. |
-| `html_list` | Render only when required, select repeating listing elements and extract fields from each element. |
-| `json_api` | Call the approved endpoint, locate the records and map the response fields. |
-| `empty_only` | Require explicit empty text and no contradictory listing cards. If the marker disappears or jobs appear, rediscover the source. |
+| `empty_only` | Check for explicit empty-state text and the absence of listing cards. If either condition changes, restart discovery. Otherwise, go directly to verification. |
+| ATS provider | Resolve the board identifier and read the applicant tracking system’s paginated API. |
+| `html_list` | Render only when required, then parse matching job records from the HTML. |
+| `json_api` | Call the configured endpoint and parse matching records from its response. |
+| Deterministic crawl | Reuse the page and URL to extract JobPosting JSON-LD, RSS or Atom feeds, embedded JSON or public API references. |
 
-Use `empty_only` when there is no reusable listing structure. An ATS or API blueprint can return zero jobs and remain valid. Record structural failures against the affected version. A temporary outage alone does not justify replacing a blueprint.
+For listing sources, the worker follows pagination before verification. If verification returns `INVALID`, the worker deactivates the blueprint and reruns the crawl workflow.
+
+</details>
+
+<details>
+<summary><strong>Blueprint discovery and generation</strong></summary>
+
+![Provider detection, structured data extraction and LLM generation feed the same dry run and verification checks](images/Blueprint%20Discovery.png)
+
+1. Look for a supported ATS provider. If none matches, look for a recognized structured source. Either match lets the worker generate rules directly.
+2. For other sites, inspect the page and render JavaScript if needed. Keep sample listings and paging controls in a sanitized DOM or API sample. Give the LLM that sample, the JSON schema and any errors from a previous attempt.
+3. Check the proposed rules against the schema and allowed scope. Run the candidate, follow pagination and verify the results before storing and activating the version. Pass the verified jobs to reconciliation.
+4. If scope, schema or verification checks fail, retry discovery while the retry count is below three. Once the limit is reached, flag the site for human review.
 
 </details>
 
 <details>
 <summary><strong>Pagination</strong></summary>
 
-Each extraction handler knows how to fetch one page. The pagination engine decides whether to fetch another, continue later or return the accumulated results.
+![The worker resolves the next page, detects loops and checkpoints a continuation when the batch limit is reached](images/Pagination.png)
 
-- **Discover the rule.** Read the paging configuration from `blueprint_json`. If more jobs are expected and the rule is missing, inspect next links, page numbers, offsets, cursors or browser requests. Test that the next page yields new job IDs. Save a working rule with the blueprint. Escalate after three failed discovery attempts.
-- **Traverse pages.** Merge records by stable job ID or canonical URL. Track visited requests, reported totals and failed pages. A repeated cursor, failed page or lack of progress before the expected end produces a partial result.
-- **Resume a batch.** At the task limit, save the next request, blueprint version, seen IDs and staged results under the same `run_id`. Queue a continuation and release the lock. The next worker reacquires it and restores progress. If the checkpoint is missing, restart safely without treating the remaining pages as a full inventory.
+Use the blueprint’s paging rule to compute the next cursor, offset or URL. If the rule is missing, discover and test the parameters. Flag the site for review after three unsuccessful retries.
+
+- When no pages remain or a request repeats, stop fetching and send the accumulated results to verification.
+- At the batch limit, save the next request and seen IDs in Redis. Queue a continuation with the same run ID.
+- Otherwise, fetch and parse the next page. Merge new IDs and repeat. If the page fails to load or adds no IDs, report a partial result for retry.
 
 </details>
 
 <details>
 <summary><strong>Verification</strong></summary>
 
-Verification reads the previous successful job count, checks required titles and URLs, removes duplicates and checks for inconsistent records. It returns a decision without modifying the job inventory. The worker passes pagination evidence to verification so it does not need to fetch the same pages again.
+![Checks on counts, duplicates, required fields, URLs and coverage distinguish four crawl outcomes](images/Crawl%20Verification.png)
 
-| Result | Evidence | Reconciliation action |
+The worker compares the result count with the previous successful crawl, removes duplicates, checks consistency and validates required fields and job URLs. For nonempty results, it checks pagination and any total reported by the source. A zero count requires explicit evidence from the board.
+
+| Outcome | Evidence | Effect on stored jobs |
 | --- | --- | --- |
-| `COMPLETE` | The correct board was exhausted, no pages were skipped and the unique count agrees with any reported total. | Insert or update seen jobs and evaluate missing jobs for deactivation. |
-| `PARTIAL` | Valid jobs were found, but coverage is incomplete or unproven. A recent-only feed is an example. | Save valid jobs, preserve unseen jobs and retain the previous complete count. Resume when possible. |
-| `CONFIRMED_EMPTY` | The correct board explicitly reports zero openings and no listings contradict it. | Record the empty result. Under the diagram’s complete-only rule, preserve existing active jobs pending a separate closure policy. |
-| `INVALID` | The source is wrong, the output is contradictory, or an unexpected drop or zero cannot be explained. | Preserve inventory. Retry temporary failures, rediscover broken rules or request review. |
+| `COMPLETE` | Valid listings cover the full board. | Insert or update observed jobs and deactivate missing jobs. |
+| `PARTIAL` | Valid listings were found, but coverage is incomplete. | Insert or update observed jobs and preserve unseen jobs. |
+| `CONFIRMED_EMPTY` | The board explicitly reports no openings and shows no listings. | Record the empty result and preserve existing jobs under the complete-only rule. |
+| `INVALID` | Data checks failed or zero results lack explicit evidence. | Skip job changes and return to blueprint recovery. |
 
 </details>
 
 <details>
-<summary><strong>Job Reconciliation</strong></summary>
+<summary><strong>Job reconciliation</strong></summary>
 
-Each crawler records the source’s employment type in `employment_type` when available. Leave it unset when the source provides no reliable type. Preserve the original label for display.
+![Reconciliation inserts and updates jobs, conditionally deactivates missing jobs and commits crawl metadata](images/Job%20Reconciliation.png)
 
-Compare the approved rows with existing records for the same company. Insert new listings, update matching records and mark missing jobs inactive only for `COMPLETE`. Update `last_crawled_at` and `last_crawl_status` for the attempt. Advance `last_successful_job_count` only after a verified full inventory or confirmed zero.
-
-Keep blueprint validity separate from inventory coverage. A verified incremental feed can be reused without authorizing deactivation. An unfinished or broken pagination rule stays a candidate. When promoting a replacement, retain the previous version and allow only one active blueprint per company. Commit approved changes once per logical run so a replay cannot repeat reconciliation.
-
-![Verification outcomes, pagination discovery and continuation, job reconciliation and site access checks](images/Crawl%20Verification.png)
+The worker compares verified records with stored jobs by company and canonical job URL. It inserts new postings and updates existing ones. Only `COMPLETE` authorizes marking unseen postings inactive. The worker then updates the career site’s crawl metadata and commits the changes.
 
 </details>
 
 ### Emailing
 
-At the start of each odd-numbered hour in the same time zone, the scheduler groups subscriptions by user ID and queues one digest task per subscriber with `notification_turned_on` set to true. Each task includes the recipient’s email, companies, target titles, employment types and locations.
+![The odd-hour scheduler queues one digest per eligible user and records the notification time after delivery](images/Emailing.png)
 
-The email worker selects active jobs matching the subscriber’s companies, titles, locations and employment types. Match any selected type. For matching, treat `coop`, `co-op`, `intern` and `internship` as one category, distinct from full-time roles. Jobs with no known type qualify only when the type filter is empty. If `last_notified_at` is null, the first digest covers the preceding 30 days. Later digests include new matches since the last successful notification. Skip empty digests.
+Every odd hour, the scheduler groups subscriptions and preferences by user ID, skips users who disabled notifications and queues one entry per remaining user.
 
-Group matches by company. Each company section expands to show linked job titles, locations and employment types. Show the full list in email clients that cannot expand sections.
+The email worker selects active jobs matching the user’s companies, titles, locations and employment types. It treats `coop`, `co-op` and `intern` as equivalent. It looks for postings after `last_notified_at`, using the previous 30 days for a first digest.
 
-Include an **Unsubscribe** button in every digest. It opens a confirmation page using a signed, recipient-specific link. Confirming turns off `notification_turned_on` without removing subscriptions or filters. Users can turn alerts back on from the dashboard.
-
-Recheck the notification setting immediately before sending. If the user opted out after queueing, skip delivery and leave `last_notified_at` unchanged. Update `last_notified_at` only after successful delivery and retain per-job delivery history to avoid duplicate messages on retries.
-
-![Odd-hour digest scheduling, opt-out filtering, employment type matching, grouped listings and unsubscribe button](images/Emailing.png)
+If there are no matches, the worker skips delivery. Otherwise, it groups jobs into expandable company sections, lists each title with its locations and employment type, and includes an unsubscribe button. After successful delivery, it updates `last_notified_at`.
 
 ### Services
 

@@ -28,7 +28,7 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 | 9 | Migrate the API Gateway backend and CRUD to Cloud Run | 🔴 Critical | Very high |
 | 10 | Rebuild the dashboard in Angular and integrate Google sign-in | 🟠 High | High |
 | 11 | Migrate scheduling and crawler workers to Cloud Scheduler, Cloud Tasks and Cloud Run | 🟠 High | High |
-| 12 | Migrate Cloud SQL to Neon Serverless PostgreSQL **🏁Serverless pilot** | 🔴 Critical | Very high |
+| 12 | Verify Cloud SQL and Redis recovery **🏁V6 pilot** | 🔴 Critical | Very high |
 | 13 | Benchmark Crawling and Emailing | 🟠 High | Medium |
 | 14 | Review the budget and assess production readiness | 🟡 Medium | Medium |
 
@@ -51,15 +51,15 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 - [ ] **Company Discovery.** Test **Add New** with manual entry and automatic URL discovery by Agent A. Have Agent B verify the careers URL. Check for an existing Career Site before saving the user’s selection.
 - [ ] Validate the URL and resolved destination before each request and redirect. Pass the approved response and final URL to Blueprint Execution or discovery.
-- [ ] Retry temporary failures after three seconds, respecting rate limits. Stop on unsafe destinations, access blocks or CAPTCHA challenges.
-- [ ] After three transient failures or a permanent block, preserve active jobs, record the failure and set `needs_human_review`.
+- [ ] Reject unsafe URLs immediately. Test three-second retry intervals for timeouts, DNS errors, 5xx, 429, 403, CAPTCHA, 404 and 410 responses. Respect provider rate limits.
+- [ ] After three failures or an unsafe URL, preserve active jobs, record the failure and set `needs_human_review`.
 
 ## Task 3. Refactor existing extractors for Blueprint Execution
 
 **Risk** — A faulty field mapping can silently drop listings or extract jobs from the wrong board.
 
 - [ ] **Crawling.** Test a supported ATS, a self-hosted structured feed, custom HTML, a JSON API, a JavaScript-rendered board and a genuinely empty site. Record expected IDs and empty-state evidence.
-- [ ] Start with saved test blueprints. Validate the JSON schema, allowed hosts and page limits before making requests.
+- [ ] Start with saved test blueprints. Validate the JSON schema, allowed hosts and page limits before making requests. Increment `fail_count` on validation failure and mark the blueprint failed when `fail_count > 3`.
 - [ ] **Blueprint Execution.** Crawl with the active blueprint. Resolve the board identifier for `ats_api`. Verify field mappings for `json_ld`, `feed`, `embedded_json`, `html_list` and `json_api`. For `empty_only`, check explicit empty text and the absence of listing cards.
 - [ ] Return staged jobs, source evidence, reported totals and paging controls. Verify that saved rules run without an LLM call or changes to active jobs.
 
@@ -67,9 +67,9 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 **Risk** — A repeated cursor can trap a worker in a loop or leave a crawl incomplete.
 
-- [ ] **Pagination.** Exercise page numbers, offsets, cursors and next links. Discover missing paging rules and verify that the next page returns new job IDs.
+- [ ] **Pagination.** Exercise page numbers, offsets, cursors and next links. Discover missing paging rules and verify that the next page returns new job IDs. Flag the site after three failed discovery retries.
 - [ ] Stop on a repeated cursor, duplicate page or failed fetch. Pass the reason and staged rows to Verification.
-- [ ] At the batch limit, save the next request and collected IDs, then queue a continuation under the same run ID.
+- [ ] At the batch limit, save the next request and collected IDs in Redis, then queue a continuation under the same run ID.
 - [ ] Interrupt a batch after checkpointing. Resume with the same run ID and blueprint version. Replay the continuation and compare unique IDs with an uninterrupted crawl.
 
 ## Task 5. Implement Verification of crawl results
@@ -86,7 +86,7 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 - [ ] **Blueprint Discovery and Generation.** If no active blueprint exists, check for a supported ATS provider, then JobPosting JSON-LD, RSS or Atom links, embedded JSON and public API references. Render JavaScript if needed. Send the sanitized source, sample rows and paging controls to the LLM for custom rules.
 - [ ] Validate the candidate schema and scope. Dry-run the candidate through Blueprint Execution, Pagination and Verification from tasks 3–5. Pass the staged results to Job Reconciliation without fetching the same pages again.
-- [ ] Break a selector, pass the validation error into repair and verify recovery. After three unsuccessful attempts, preserve inventory and flag the site for review. Rediscover when an empty-only rule encounters listings.
+- [ ] Deactivate an invalid active blueprint and rerun discovery. Break a selector, pass the validation error into repair and verify recovery. After three unsuccessful attempts, preserve inventory and flag the site for review. Rediscover when an empty-only rule encounters listings.
 
 ## Task 7. Refactor Job Reconciliation to use verification results
 
@@ -116,8 +116,8 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 - [ ] Follow the [migration plan](MigrationPlan.md#v6-migration-plan). Publish versioned images, isolate staging queues and configure Secret Manager, service identities and authenticated worker endpoints.
 - [ ] Keep Cloud SQL during the application cutover. Bound connection pools and maximum instance counts. Confirm startup from zero and reject unauthenticated worker calls.
-- [ ] **API Gateway and CRUD.** Replace synchronous Redis requests with direct Django handlers. Queue discovery with an operation ID and persist progress in PostgreSQL.
-- [ ] Stop a worker after saving pending work but before enqueueing. Verify the recovery sweep submits it once. Drain old Redis consumers before retiring them.
+- [ ] **API Gateway and CRUD.** Handle authentication in Django. Reject unauthorized requests before dispatch. Send request IDs and actor context over Redis Streams, enforce ownership in CRUD and correlate replies on a separate stream. Test out-of-order replies and timeouts. Queue discovery with an operation ID and persist progress in PostgreSQL.
+- [ ] Stop a worker after saving pending work but before enqueueing. Verify the recovery sweep submits it once. Verify private Redis connectivity from Cloud Run and keep consumers running during idle periods.
 
 ## Task 10. Rebuild the dashboard in Angular and integrate Google sign-in
 
@@ -125,8 +125,8 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 - [ ] **User Flow.** Port the [dashboard](architecture.md#angular-dashboard) to Angular, TypeScript, Angular Material and Reactive Forms. Verify deep links, same-origin API routing, CSRF and write idempotency.
 - [ ] **CRUD and Company Discovery.** Test the 200 ms RxJS search delay, stale responses, company discovery, editable preferences and notification controls. Keep React available for independent rollback.
-- [ ] For [issue 4](Issues.md), capture a returning-user network trace. Verify a single session lookup and parallel subscription and company requests. Compare time to usable dashboard with React.
-- [ ] For [issue 3](Issues.md), test Google sign-in separately. Require owner confirmation before linking an existing account. Verify session expiry, cross-instance logout and denial of another user’s records.
+- [ ] Preserve the [returning-user fix](LaggingSolution.md) for V5 issue 7. Trace one session lookup starting alongside the catalog request. Show user info immediately, load subscriptions only after authentication and filter once both lists arrive. Test both response orders and signed-out visits. Compare time to usable dashboard with React.
+- [ ] Test valid and expired Google ID tokens, account creation, database session restoration and cookie removal on logout. Require owner confirmation before linking an existing account. Verify session expiry, cross-instance logout and denial of another user’s records.
 
 ## Task 11. Migrate scheduling and crawler workers to Cloud Scheduler, Cloud Tasks and Cloud Run
 
@@ -137,19 +137,19 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 - [ ] **Crawler Worker.** Acquire the company lock, load active jobs and last crawl metadata, then check for an active blueprint after site validation. Verify lock release after success, failure and continuation. Exercise HTTP and Chromium workers from zero instances. Start with one browser request per instance and measure memory, queue age and database connections.
 - [ ] Disable old triggers before enabling replacements. Confirm replaying a scheduled slot produces no duplicate jobs or emails.
 
-## Task 12. Migrate Cloud SQL to Neon Serverless PostgreSQL
+## Task 12. Verify Cloud SQL and Redis recovery
 
-**Risk** — Switching databases while both stacks can write can split inventory and delivery history.
+**Risk** — A lost checkpoint or replayed request could close valid jobs, duplicate a write or resend a digest.
 
-- [ ] Verify Neon region, data residency, extension compatibility, TLS, pooled connections, backup retention and latency before approving the database move.
-- [ ] Restore a Cloud SQL export into an isolated branch. Compare counts, sequences, indexes, blueprint JSON, active jobs and delivery timestamps. Test database suspension and wake-up.
-- [ ] Rehearse pausing dispatch, draining workers, freezing writes, taking a final backup and switching all service revisions to one writer.
-- [ ] Rehearse rollback before and after new writes. Reconcile post-cutover changes before restoring Cloud SQL as the writer.
+- [ ] Restore a Cloud SQL backup in isolation. Compare schema, subscriptions, sessions, blueprint versions, active jobs and delivery history with the source snapshot.
+- [ ] Restart a Redis consumer during a write. Reclaim pending messages and verify ownership, request correlation and a single committed change.
+- [ ] Expire a pagination checkpoint and replay the run from the beginning. Verify deduplication and ensure incomplete coverage cannot deactivate jobs.
+- [ ] Rehearse the [cutover and rollback](MigrationPlan.md#9-monitoring-and-cutover) with dispatch paused and the previous application revision using the compatible schema.
 
-### 🏁 Milestone 2. Verified serverless pilot
+### 🏁 Milestone 2. Verified V6 pilot
 
 - [ ] Replay milestone 1 over a full day. Verify a single dispatch per slot, safe continuation after instance shutdown and no duplicate deliveries.
-- [ ] Confirm services scale to zero when idle. Record database suspension separately. Retire old infrastructure only after the rollback window and restore checks pass.
+- [ ] Check that idle Cloud Run services scale down while Redis consumers and Cloud SQL stay available. Measure stream backlog, checkpoint memory and database connections before retiring superseded processes.
 
 ## Task 13. Benchmark Crawling and Emailing
 
@@ -158,5 +158,5 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 ## Task 14. Review the budget and assess production readiness
 
-- [ ] **Cost review** — Compare actual Cloud Run, Neon, network, queue, model and email charges with the monthly pilot ($21.89), small launch ($70.50) and growth ($97.77) estimates. Publish anonymized results and explain material differences.
-- [ ] **Product decisions** — Review [issues 1, 2 and 5](Issues.md) for custom alert times, multiple careers sites and fuzzy title matching. Record scope and acceptance criteria before scheduling implementation. Revisit issues 3 and 4 using task 10 evidence.
+- [ ] **Cost review** — Compare actual Cloud Run, Cloud SQL, Redis host, network, queue, model and email charges with the [monthly estimates](Budget.md#production-launch) for pilot, small launch and growth. Publish anonymized results and explain material differences.
+- [ ] **Product decisions** — Review [issues 1, 2 and 5](Issues.md) for custom alert times, multiple careers sites and fuzzy title matching. Record scope and acceptance criteria before scheduling implementation.

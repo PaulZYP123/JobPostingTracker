@@ -19,7 +19,7 @@ The starting point is the V5 repository and its deployment notes. Confirm the li
 | --- | --- | --- |
 | [Application database](../V5%20%28second%20sprint%29/postgres_cloud_sql_migration.md) | Cloud SQL for PostgreSQL | Users, subscriptions, companies, jobs, task history and delivery records. |
 | [Messaging](../V5%20%28second%20sprint%29/v5_redis_streams_and_cloud_tasks.md) | Redis Streams and Cloud Tasks | Outstanding requests, replies, pending deliveries and retry identities. Drain transient messages before retiring consumers. |
-| Browser sessions | Django signed cookies | Preserve signing keys and cookie settings during the hosting move. Migrate session storage separately. |
+| Browser sessions | Django session cookie | Check the deployed session backend against the [API contract](../../frontend/API.md). Preserve signing keys and cookie settings during the hosting move. |
 
 ## Scheduled jobs
 
@@ -33,14 +33,14 @@ The [scheduler](../../backend/services/scheduler/README.md) supports several cra
 
 # Planned Tech Stack
 
-V6 uses request-driven services and scheduled tasks. Application instances can scale to zero between requests. PostgreSQL stores the state workers need to resume interrupted runs.
+Cloud Run hosts HTTP services and task workers. Keep Cloud SQL for PostgreSQL and a private Redis service with continuously running CRUD consumers. The [budget](Budget.md) assumes Redis and those consumers share the existing VM. Verify capacity before cutover.
 
 ## Application and processing
 
 | Function | Planned tech stack | Responsibility |
 | --- | --- | --- |
 | Frontend | Angular, TypeScript, RxJS, Angular Material and Nginx on Cloud Run | Serve the dashboard and proxy same-origin API requests. |
-| API and subscriptions | Google Cloud API Gateway, OpenAPI, Django and Django REST Framework on Cloud Run | Authenticate requests and handle subscription and preference changes directly in Django. |
+| API and subscriptions | Google Cloud API Gateway, OpenAPI, Django and Django REST Framework on Cloud Run | Handle authentication in Django. Authorize business requests and correlate Redis Streams replies by request ID. |
 | Authentication | Google OAuth and Django database sessions | Link identities, check permissions and revoke sessions on sign-out. |
 | Company discovery | Python workers on Cloud Run, OpenAI or Gemini | Find and verify careers URLs on demand. |
 | Crawling | Cloud Run, HTTPX, Beautiful Soup, Pydantic and Playwright with Chromium | Execute saved blueprints, render pages when needed and verify inventory before reconciliation. |
@@ -51,7 +51,8 @@ V6 uses request-driven services and scheduled tasks. Application instances can s
 
 | Store | Planned tech stack | Data and lifecycle |
 | --- | --- | --- |
-| Application and workflow state | PostgreSQL on Cloud SQL during migration, then Neon Serverless PostgreSQL | Preserve users, sessions, subscriptions, jobs, blueprint versions, leases, checkpoints and delivery records. Neon compute can suspend when idle. |
+| Application and workflow state | PostgreSQL on Cloud SQL | Preserve identities, sessions, subscriptions, jobs, blueprint versions, leases, staged rows and delivery records. |
+| Messaging and pagination | Private Redis | Separate request and response streams. Store the next request and seen IDs by run ID with expiry and cleanup. |
 | Container images | Artifact Registry | Keep versioned images for deployment and rollback. |
 | Credentials | Secret Manager | Store database credentials, signing keys and provider secrets with per-service access. |
 
@@ -70,9 +71,7 @@ Cloud Run IAM and service accounts restrict access to private endpoints. Cloud L
 
 # V6 Migration Plan
 
-The goal is to retire the application VMs, persistent Redis consumers and provisioned database compute. Use **Cloud Run** for HTTP services, **Cloud Scheduler** for timed dispatch and **Cloud Tasks** for background work. Keep PostgreSQL compatibility. Move the application first, then migrate Cloud SQL to **Neon** if the database checks below pass.
-
-The migration is complete when an incoming request or scheduled task can start each service from zero, work survives instance shutdown, and no VM or continuously running listener is required. Frequent traffic can keep compute active. Storage and other usage can still incur charges.
+Move the HTTP and scheduled workloads independently. Keep one database writer path per operation and preserve the Redis request and response contract. Rehearse each rollback in staging before moving production traffic.
 
 ## 1. Container images, networking and permissions
 
@@ -83,12 +82,12 @@ The migration is complete when an incoming request or scheduled task can start e
 
 ## 2. PostgreSQL and durable workflow state
 
-Keep [Cloud SQL connected to Cloud Run](https://cloud.google.com/sql/docs/postgres/connect-run) for the first cutover. Apply backward-compatible migrations before routing traffic. Run schema migrations once per release through a controlled job.
+Keep [Cloud SQL connected to Cloud Run](https://cloud.google.com/sql/docs/postgres/connect-run) throughout the migration. Apply backward-compatible migrations before routing traffic. Run schema migrations once per release through a controlled job.
 
 | Durable record | Key | Recovery behavior |
 | --- | --- | --- |
 | Dispatch | Workflow and scheduled slot | A retry resumes missing tasks for the same slot. |
-| Crawl run | Company and run ID | Track the pinned blueprint version, lease owner, expiry, checkpoint and verification status. |
+| Crawl run | Company and run ID | Track the pinned blueprint version, lease owner, expiry, batch number and verification status. |
 | Staged jobs | Run ID and canonical job URL | Merge repeated pages without duplicating listings. |
 | Blueprint | Company and version | Keep the last verified version available during repair. |
 | Delivery | User and digest window | Persist the selected jobs, provider idempotency key and delivery result. |
@@ -102,18 +101,18 @@ Deploy the Angular rewrite separately from the backend cutover so either release
 
 1. **Port the dashboard.** Keep React available while building the [Angular dashboard](architecture.md#angular-dashboard) against the existing API. Port sign-in, subscriptions, company search and discovery, preference forms, notification controls and unsubscribe confirmation. Allow signed unsubscribe links to open without a dashboard session.
 2. **Preserve the browser contract.** Serve the Angular CLI production build through Nginx on Cloud Run. Route client-side deep links to `index.html` while excluding API routes and static assets. Keep `/api/*` on the same origin and forward cookies, CSRF and idempotency headers to API Gateway.
-3. **Remove the Redis round trip.** Point a staging [OpenAPI configuration](../../backend/services/api-gateway/openapi.yaml) at private Django on Cloud Run. Set the backend audience to the service URL. Call existing CRUD handlers directly within Django. Preserve ownership checks, status codes and duplicate-write protection.
-4. **Move long operations off the request path.** Return an operation ID for company discovery. Queue the work, persist its status and let the dashboard fetch the result. Verify the proposed URL and check for an existing company before saving a subscription.
-5. **Verify the dashboard.** Resolve the session once and load independent subscription and company requests in parallel. Test returning users, preference edits, notification toggles, CSRF rejection and access across accounts. Drain outstanding Redis replies before stopping the old consumers.
+3. **Preserve Redis routing.** Point the staging [OpenAPI configuration](../../backend/services/api-gateway/openapi.yaml) at private Django on Cloud Run. Configure private network access to Redis. Reject unauthorized calls with 401 or 403 before dispatch. Send the request ID and server-derived actor context to the request stream. Consumers check ownership and write replies to the response stream. Match replies by ID within the gateway deadline. Test concurrent callers, timeouts and idempotent retries.
+4. **Move long operations off the request path.** Return an operation ID for company discovery. Queue the work, persist its status and let the dashboard fetch the result. Accept manual input or an Agent A suggestion. Agent B verifies the company and site. Offer correction on failure and reuse an existing record before creating a new one.
+5. **Preserve [parallel dashboard loading](LaggingSolution.md).** Start one session lookup alongside the company catalog. Show the restored user immediately and load subscriptions only for that user. Filter by company ID once both lists arrive. Test both completion orders, sign-out, preference edits, notification toggles and CSRF rejection.
 
 ## 4. Authentication and sessions
 
-Move Google sign-in separately from the infrastructure switch. Register the production callback URL and validate the OAuth response. Link identities by provider and subject. Require an authenticated account owner to confirm linking an existing account. Store sessions in PostgreSQL and revoke the session on logout. Test sign-in, account linking, expiry and logout across different instances.
+Verify the deployed Google sign-in flow against the [authentication design](architecture.md#authentication). Validate the Google ID token and reject expired or invalid tokens. Look up or create the account by provider and subject. Require owner confirmation before linking an existing account. Store sessions in PostgreSQL, restore the user from the session cookie and revoke the session and clear the cookie on logout. Test across instances.
 
 ## 5. Scheduled dispatch and queues
 
-1. **Replace the scheduler loop.** Configure two authenticated Cloud Scheduler calls using the schedules above. Derive the slot from the scheduled time, with a documented policy of one run per local hour during daylight-saving changes. Persist the slot before dispatch.
-2. **Reuse the existing queues.** Send one crawl per company to `jobalerts-crawl-queue` and one digest per opted-in user to `jobalerts-notification-queue`. Add a separate discovery queue. Use stable task names and durable completion records to handle duplicate deliveries.
+1. **Replace the scheduler loop.** Configure authenticated Cloud Scheduler calls for the two schedules above and an hourly pending-work sweep. Derive the slot from the scheduled time, with a documented policy of one run per local hour during daylight-saving changes. Persist the slot before dispatch.
+2. **Reuse the existing queues.** Send one crawl per company with company name, website, run ID and task type to `jobalerts-crawl-queue` and one digest per opted-in user to `jobalerts-notification-queue`. Add a separate discovery queue. Use stable task names and durable completion records to handle duplicate deliveries.
 3. **Bound each invocation.** Page through large dispatch lists and persist progress. Return success only after the batch or its pending work is durable. Compare company and user IDs against the old scheduler in a staging queue before enabling production triggers.
 
 See [Cloud Scheduler authentication](https://cloud.google.com/scheduler/docs/http-target-auth) and [Cloud Tasks with Cloud Run](https://cloud.google.com/run/docs/triggering/using-tasks).
@@ -121,9 +120,9 @@ See [Cloud Scheduler authentication](https://cloud.google.com/scheduler/docs/htt
 ## 6. Crawler and blueprint discovery
 
 1. **Acquire a company lease.** Atomically claim the run in PostgreSQL. Reject stale owners at commit and release the lease on completion or handoff. A replacement worker can resume after expiry.
-2. **Execute the blueprint.** Validate the careers URL and approved hosts. Reuse the active blueprint or discover an ATS template, structured source or custom extraction rule. Use Chromium only when rendering is necessary. Give the model sanitized samples for custom rules and validate the returned JSON before a dry run.
-3. **Continue pagination.** Save staged jobs, visited cursors, the next request and pending continuation together before the task deadline. Resume with the same run ID and blueprint version. A repeated cursor or failed page yields a partial result. An unfinished batch cannot close jobs.
-4. **Verify and reconcile.** Compare unique jobs with source totals, paging evidence and prior inventory. Only `COMPLETE` can deactivate missing jobs. Preserve unseen jobs on partial results. Require explicit evidence for confirmed zero. Reject invalid output and flag repeated repair failures for review.
+2. **Validate and extract.** Load active jobs and crawl metadata. Reject unsafe URLs immediately. Follow the [site validation and blueprint rules](architecture.md#crawling) for three-second retries, review flags and failure counters. Validate schema, hosts and page limits before execution. When discovery is needed, prefer ATS templates, then structured sources, then sanitized samples for model-generated rules. Dry-run, paginate and verify before activation.
+3. **Continue pagination.** Stage rows and pending work in Cloud SQL. Save the next request and seen IDs in Redis under the run ID before dispatching a continuation. Resume with the pinned blueprint version. If the checkpoint is missing or stale, replay from the start with deduplication. Never interpret lost progress as the end of a board.
+4. **Verify and reconcile.** Compare unique jobs with required fields, URLs, source totals, paging evidence and prior counts. Only `COMPLETE` can deactivate missing jobs. Upsert valid `PARTIAL` rows and preserve unseen jobs. Record `CONFIRMED_EMPTY` only with explicit evidence and preserve existing jobs. On `INVALID`, skip inventory writes, deactivate the invalid blueprint and restart discovery. Commit valid job changes and crawl metadata together.
 5. **Prove recovery.** Test an ATS board, a self-hosted listing, a JavaScript site and an explicitly empty board. Interrupt a multi-page run, replay its continuation and compare the final job IDs with an uninterrupted run.
 
 ### Scale crawler workers from zero
@@ -137,14 +136,11 @@ Use [Cloud Run autoscaling](https://cloud.google.com/run/docs/about-instance-aut
 3. **Handle retries.** Persist the delivery intent before calling Resend. Reuse the same payload and idempotency key on retry. Record acceptance and advance the notification cutoff together. Investigate uncertain sends outside the provider’s deduplication window before resending.
 4. **Verify delivery.** Use a test mailbox to exercise unsubscribe after queueing, duplicate tasks and a crash after provider acceptance. Confirm that no duplicate digest arrives.
 
-## 8. Move database compute to serverless PostgreSQL
+## 8. Cloud SQL and Redis recovery
 
-Cloud SQL remains a provisioned cost during the transition. The proposed final database is [Neon with scale to zero](https://neon.com/docs/introduction/scale-to-zero). This adds a provider outside Google Cloud. Verify region, data residency, TLS, latency, backup retention and transfer costs before approving the move.
-
-1. **Rehearse on a copy.** Restore a PostgreSQL export into an isolated branch. Check extensions, roles, sequences, indexes, JSONB blueprints and Django migrations. Compare row counts and representative subscription, job and delivery queries.
-2. **Test cold starts.** Use pooled connections for request traffic and a direct connection for migrations. Let compute suspend, then run a dashboard request and scheduled batch. Check timeouts, transaction behavior and connection limits. Avoid idle database polling that prevents suspension.
-3. **Switch writers once.** Pause dispatch, drain workers and briefly freeze writes. Take a final backup, restore the final dataset and verify counts and latest delivery timestamps. Switch the database secret for every service and confirm the old revisions cannot write before resuming.
-4. **Protect rollback.** Keep Cloud SQL read-only through the rollback window. Before new writes, revert the connection secret if checks fail. After new writes, freeze writes again and reconcile the delta back to Cloud SQL before switching. Never run both databases as independent writers.
+1. Restore a Cloud SQL backup to an isolated instance. Compare row counts, sequences, indexes, blueprint versions, active jobs, session records and delivery timestamps. Verify compatibility with the previous application revision.
+2. Restart a consumer during a write. Reclaim pending messages, deduplicate the operation and verify the response reaches only its caller. Simulate Redis checkpoint expiry and compare the resumed crawl with a clean run.
+3. Rehearse rollback by pausing dispatch, draining in-flight work and reverting application revisions against the compatible schema. Resume from recorded slots. For data loss, isolate writers and reconcile deliveries and changes since the backup before reopening writes.
 
 ## 9. Monitoring and cutover
 
@@ -156,8 +152,8 @@ Use Cloud Logging and Cloud Monitoring to track request latency, cold starts, qu
 | API | Same responses, authorization and subscription records on both paths | Route traffic to the prior revision and restore its consumers if needed. |
 | Workers | Matching job IDs, safe retries and no real emails during shadow tests | Pause new queues and resume the old workers from recorded progress. |
 | Schedules | One dispatch per slot and no duplicate digests across a full day | Disable new triggers before restarting the previous scheduler. |
-| Database | Matching records, successful wake-up and a tested restore | Follow the database rollback procedure above. |
+| Cloud SQL and Redis | Tested restore, pending message recovery and checkpoint replay | Pause dispatch and follow the recovery procedure above. |
 
-After a full daily cycle and a successful rollback rehearsal, retire the old VMs and Redis consumers. Remove Cloud SQL only after the rollback window and backup validation. Confirm all services scale down during an idle test.
+After a full daily cycle and rollback rehearsal, retire superseded application processes only. Keep Redis, CRUD consumers and Cloud SQL available. Verify that idle HTTP and task services can scale down.
 
-The [V6 budget](Budget.md) still models VM hosting and Cloud SQL. Recalculate it using measured Cloud Run CPU and memory time, browser duration, database compute and storage, scheduled calls, queue operations, gateway traffic, logs, network transfer, model calls and email volume before production approval.
+The [V6 budget](Budget.md) includes the retained VM and Cloud SQL. Recalculate it using measured Cloud Run CPU and memory time, browser duration, database compute and storage, scheduled calls, queue operations, gateway traffic, logs, network transfer, model calls and email volume before production approval.
