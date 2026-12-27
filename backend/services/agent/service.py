@@ -1,11 +1,9 @@
 """Server-configured LLM client (Google Gemini or OpenAI) for proposal and verification."""
 
-import ipaddress
 import json
 import os
 import re
-import socket
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
@@ -16,6 +14,8 @@ from databases.normalization import (
     urls_match,
 )
 
+from services.site_access import SiteClient, SiteAccessError
+
 from .models import (
     ExistingSiteCheckRequest,
     ExistingSiteCheckResponse,
@@ -24,7 +24,6 @@ from .models import (
     Verification,
     VerificationRequest,
     VerificationResponse,
-    _public_url,
 )
 
 
@@ -45,22 +44,6 @@ def _strip_json_fence(text: str) -> str:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     return cleaned.strip()
-
-
-def _assert_public_host(url: str) -> None:
-    """Reject non-public hostnames and private/loopback/link-local/metadata IPs (SSRF guard)."""
-    _public_url(url)
-    host = urlsplit(url).hostname or ""
-    try:
-        infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise ValueError("Host could not be resolved") from exc
-    if not infos:
-        raise ValueError("Host could not be resolved")
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        if not ip.is_global:
-            raise ValueError("Non-public IP address rejected")
 
 
 class AgentService:
@@ -186,34 +169,19 @@ class AgentService:
 
     def _fetch_page_excerpt(self, url: str) -> tuple[str, int, str, str]:
         """Safely fetch a public HTTP(S) page for OpenAI verification."""
-        current = url
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; JobPostingTrackerBot/1.0)",
             "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
         }
-        with httpx.Client(
-            transport=self._transport,
-            timeout=12.0,
-            follow_redirects=False,
-        ) as client:
-            for _ in range(4):
-                if self._transport is None:
-                    _assert_public_host(current)
-                resp = client.get(current, headers=headers)
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("location"):
-                    current = urljoin(current, resp.headers["location"])
-                    _public_url(current)
-                    continue
-                if resp.status_code != 200:
-                    return current, resp.status_code, "", ""
-                raw_html = resp.text[:150000]
-                soup = BeautifulSoup(raw_html, "html.parser")
-                for tag in soup(["script", "style", "noscript", "svg"]):
-                    tag.decompose()
-                title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
-                excerpt = " ".join(soup.get_text(" ", strip=True).split())[:5000]
-                return current, 200, title[:300], excerpt
-        return current, 310, "", ""
+        transport = self._transport if isinstance(self._transport, httpx.MockTransport) else None
+        with SiteClient(transport=transport, timeout=12.0, headers=headers) as client:
+            response = client.get(url)
+        soup = BeautifulSoup(response.text[:150000], "html.parser")
+        for tag in soup(["script", "style", "noscript", "svg"]):
+            tag.decompose()
+        title = (soup.title.string or "").strip() if soup.title and soup.title.string else ""
+        excerpt = " ".join(soup.get_text(" ", strip=True).split())[:5000]
+        return str(response.url), response.status_code, title[:300], excerpt
 
     def propose(self, request: ProposalRequest) -> Proposal:
         instructions = (
@@ -245,6 +213,13 @@ class AgentService:
         if self._use_openai():
             return self._verify_openai(request, instructions)
 
+        # Gemini retrieves the URL remotely. Check local access before submitting it.
+        if not isinstance(self._transport, httpx.MockTransport):
+            try:
+                with SiteClient(timeout=12.0) as client:
+                    client.get(request.candidate_url)
+            except SiteAccessError:
+                return VerificationResponse(verified=False, hint="Check the official job listings URL.")
         text, candidate = self._generate_gemini(instructions, request, "url_context")
         try:
             decision = Verification.model_validate_json(text)
@@ -297,18 +272,6 @@ class AgentService:
             return VerificationResponse(
                 verified=verified,
                 hint=None if verified else "Check the company name and try its official job listings URL.",
-            )
-
-        # Some employer ATS sites block direct bots (403/429); verify via OpenAI web search.
-        if status_code in (403, 429):
-            text = self._generate_openai(instructions, request.model_dump_json(), web_search=True)
-            try:
-                decision = Verification.model_validate_json(text)
-            except ValueError:
-                raise _invalid_result() from None
-            return VerificationResponse(
-                verified=decision.verified,
-                hint=None if decision.verified else "Check the company name and try its official job listings URL.",
             )
 
         return VerificationResponse(

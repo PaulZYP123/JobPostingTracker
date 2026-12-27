@@ -3,10 +3,21 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Optional
+from typing import Any, Optional
+from uuid import uuid4
 
 from databases.jobs.repository import JobRepository, normalize_unique_key, utc_now_unix
+from databases.jobs.workflow import CrawlWorkflow
+from databases.subscriptions.repository import SubscriptionRepository
+from services.site_access import SiteAccessError, SiteClient, UnsafeDestination
 
+from .blueprints import Blueprint
+from .pagination import (
+    PaginationCheckpointStore,
+    build_default_checkpoint_store,
+    run_paginated_batch,
+)
+from .verification import verify_crawl
 from .extractors import (
     CareerSiteFetcher,
     DeterministicExtractor,
@@ -75,15 +86,202 @@ class CrawlerService:
         fetcher: Optional[CareerSiteFetcher] = None,
         deterministic_extractor: Optional[DeterministicExtractor] = None,
         llm_extractor: Optional[LLMFallbackExtractor] = None,
+        sub_repo: Optional[SubscriptionRepository] = None,
+        checkpoint_store: Optional[PaginationCheckpointStore] = None,
+        dispatcher: Optional[Any] = None,
+        batch_page_limit: int = 10,
+        discover_pagination: Optional[bool] = None,
     ) -> None:
         self.repository = repository
+        self.sub_repo = sub_repo
+        self.checkpoint_store: PaginationCheckpointStore = checkpoint_store or build_default_checkpoint_store()
+        self.dispatcher = dispatcher
+        self.batch_page_limit = max(1, int(batch_page_limit))
+        self.discover_pagination = (
+            bool(discover_pagination)
+            if discover_pagination is not None
+            else (sub_repo is not None or checkpoint_store is not None or dispatcher is not None)
+        )
         self.fetcher = fetcher or CareerSiteFetcher()
         self.scheduled_fetcher = fetcher or CareerSiteFetcher(ats_only=True)
         self.deterministic_extractor = deterministic_extractor or DeterministicExtractor()
         self.llm_extractor = llm_extractor or LLMFallbackExtractor()
 
+    def _execute_saved(self, request: CrawlRequest, company_id: str, workflow: CrawlWorkflow, saved):
+        batch = request.batch_number
+        run_id = request.run_id or str(uuid4())
+        expected = request.expected_checkpoint if batch > 0 else None
+        version = saved["version"] if saved else request.blueprint_version
+        summary = dict(crawl_run_id=run_id, company_id=company_id, company_name=request.company_name,
+                       target_job=request.target_job, career_url=request.website, discovered_count=0,
+                       created_count=0, updated_count=0, unchanged_count=0, deactivated_count=0,
+                       extraction_failed_count=0, strategy_used="blueprint",
+                       blueprint_version=version, batch_number=batch)
+        if saved is None or (batch == 0 and saved["status"] != "active"):
+            return CrawlResponse(**summary, status="failed", error_message="Blueprint requires repair")
+
+        token = workflow.claim(
+            company_id, run_id, version, ttl=900, batch=batch, expected=expected,
+            company_name=request.company_name[0], career_url=request.website,
+        )
+        if token is None:
+            if batch > 0:
+                run = workflow.get_run(run_id)
+                if (run and run["company_id"] == company_id and run["blueprint_version"] == version
+                        and (run["batch_number"] > batch or run["status"] != "running")):
+                    return CrawlResponse(
+                        **summary,
+                        status="partial" if run["status"] != "running" else "running",
+                        deduplicated=True,
+                    )
+            return CrawlResponse(**summary, status="failed", error_message="Crawl lease unavailable")
+
+        effective_limit = request.batch_page_limit or self.batch_page_limit
+        redis_state = self.checkpoint_store.load(run_id) if batch > 0 else None
+        prior_staged = workflow.get_staged_jobs(run_id) if batch > 0 else None
+        try:
+            rule = Blueprint.model_validate(saved["blueprint_json"])
+            with SiteClient() as client:
+                batch_res = run_paginated_batch(
+                    rule=rule,
+                    website=request.website,
+                    client=client,
+                    run_id=run_id,
+                    company_id=company_id,
+                    blueprint_version=version,
+                    batch_number=batch,
+                    expected_checkpoint=expected,
+                    redis_checkpoint=redis_state,
+                    prior_staged_jobs=prior_staged,
+                    batch_page_limit=effective_limit,
+                    discover_pagination=self.discover_pagination,
+                )
+            batch_res.source_evidence["version"] = version
+            raw_batch_count = len(batch_res.batch_jobs)
+            if request.max_jobs:
+                batch_res.batch_jobs = batch_res.batch_jobs[:request.max_jobs]
+            capped = bool(request.max_jobs and raw_batch_count > request.max_jobs)
+        except Exception as exc:
+            access = isinstance(exc, SiteAccessError)
+            error = str(exc) or type(exc).__name__
+            committed = workflow.advance(token, batch, expected, [], staged_only=True, error=error,
+                                         invalid_rule=not access or isinstance(exc, UnsafeDestination))
+            self.checkpoint_store.delete(run_id)
+            if access and committed:
+                (self.sub_repo or SubscriptionRepository()).record_access_failure(company_id)
+            return CrawlResponse(**summary, status="failed", error_message=error, needs_human_review=access)
+
+        if batch_res.stop_reason == "batch_limit_reached" and batch_res.next_request is not None:
+            if batch_res.checkpoint_payload is not None:
+                self.checkpoint_store.save(run_id, batch_res.checkpoint_payload)
+            if not workflow.advance(token, batch, expected, batch_res.batch_jobs,
+                                    next_request=batch_res.next_request):
+                return CrawlResponse(**summary, status="failed", error_message="Crawl lease expired")
+            continuation_queued = False
+            enqueue_error: Optional[str] = None
+            if self.dispatcher is not None:
+                cont_task_key = f"crawl:{company_id}:{run_id}:b{batch + 1}"
+                cont_payload = {
+                    "task_key": cont_task_key,
+                    "task_type": "continuation",
+                    "company_id": company_id,
+                    "company_name": request.company_name,
+                    "website": request.website,
+                    "target_job": request.target_job,
+                    "max_jobs": request.max_jobs,
+                    "run_id": run_id,
+                    "blueprint_version": version,
+                    "batch_number": batch + 1,
+                    "expected_checkpoint": batch_res.next_request,
+                    "batch_page_limit": effective_limit,
+                }
+                try:
+                    self.dispatcher.enqueue("crawl", task_key=cont_task_key, payload=cont_payload)
+                    workflow.mark_work_submitted(run_id, batch + 1)
+                    continuation_queued = True
+                except Exception as exc:
+                    enqueue_error = f"Continuation enqueue failed: {exc}"
+            summary["discovered_count"] = len(batch_res.batch_jobs)
+            return CrawlResponse(
+                **summary,
+                status="running",
+                staged_jobs=batch_res.batch_jobs,
+                source_evidence=batch_res.source_evidence,
+                reported_total=batch_res.reported_total,
+                paging_controls=batch_res.paging_controls,
+                pages_fetched=batch_res.pages_fetched,
+                stop_reason=batch_res.stop_reason,
+                continuation_queued=continuation_queued,
+                next_request=batch_res.next_request,
+                error_message=enqueue_error,
+            )
+
+        combined_for_verify = (list(prior_staged or []) + list(batch_res.batch_jobs)) if batch > 0 else list(batch_res.batch_jobs)
+        previous_count: Optional[int] = None
+        if self.sub_repo is not None:
+            site_row = self.sub_repo.get_company(company_id)
+            if site_row is not None:
+                previous_count = site_row.get("last_successful_job_count")
+        verification = verify_crawl(
+            combined_for_verify,
+            allowed_hosts=rule.allowed_hosts,
+            source_evidence=batch_res.source_evidence,
+            reported_total=batch_res.reported_total,
+            paging_controls=batch_res.paging_controls,
+            stop_reason=batch_res.stop_reason,
+            previous_job_count=previous_count,
+            capped=capped,
+        )
+        batch_res.source_evidence["verification"] = {
+            "outcome": verification.outcome,
+            "reason": verification.reason,
+            "reasons": verification.reasons,
+            "unique_count": verification.unique_count,
+            "duplicates_removed": verification.duplicates_removed,
+        }
+        run_error = batch_res.error_message or (
+            verification.reason if verification.outcome == "INVALID" else None
+        )
+        if not workflow.advance(token, batch, expected, batch_res.batch_jobs,
+                                outcome=verification.outcome, error=run_error):
+            return CrawlResponse(**summary, status="failed", error_message="Crawl lease expired")
+        self.checkpoint_store.delete(run_id)
+        if batch_res.needs_human_review:
+            (self.sub_repo or SubscriptionRepository()).flag_human_review(company_id, crawl_status="partial")
+        all_staged = workflow.get_staged_jobs(run_id) if batch > 0 else batch_res.batch_jobs
+        if request.max_jobs:
+            all_staged = all_staged[:request.max_jobs]
+        summary["discovered_count"] = len(all_staged)
+        return CrawlResponse(
+            **summary,
+            status="partial",
+            staged_jobs=all_staged,
+            source_evidence=batch_res.source_evidence,
+            reported_total=batch_res.reported_total,
+            paging_controls=batch_res.paging_controls,
+            pages_fetched=batch_res.total_pages_fetched,
+            stop_reason=batch_res.stop_reason,
+            verification_outcome=verification.outcome,
+            verification_reason=verification.reason,
+            verification_reasons=verification.reasons,
+            needs_human_review=batch_res.needs_human_review,
+            error_message=run_error,
+        )
+
     def crawl_company(self, request: CrawlRequest, *, scheduled: bool = False) -> CrawlResponse:
         company_id = request.company_id or slugify_company(request.company_name[0], request.website)
+        if self.repository.config.is_postgres:
+            workflow = CrawlWorkflow(self.repository.config)
+            if request.batch_number > 0:
+                saved = (
+                    workflow.get_blueprint(company_id, request.blueprint_version)
+                    if request.blueprint_version is not None
+                    else None
+                )
+                return self._execute_saved(request, company_id, workflow, saved)
+            saved = workflow.current_rule(company_id)
+            if saved:
+                return self._execute_saved(request, company_id, workflow, saved)
         run_id = self.repository.start_crawl_run(
             company_id=company_id,
             company_name=request.company_name,
@@ -96,16 +294,20 @@ class CrawlerService:
             if scheduled and not discovery.strategy_used.startswith("structured_api:"):
                 discovery = replace(discovery, candidates=[], is_complete=False)
         except Exception as exc:
-            error_msg = f"Failed to fetch career site {request.website}: {exc}"
+            error_msg = f"Failed to fetch career site: {exc}"
             # Failed crawl MUST NOT deactivate existing active jobs.
             self.repository.finish_crawl_run(
                 run_id=run_id,
                 status="failed",
                 error_message=error_msg,
             )
+            if isinstance(exc, SiteAccessError):
+                sites = self.sub_repo or SubscriptionRepository()
+                sites.record_access_failure(company_id)
             return CrawlResponse(
                 crawl_run_id=run_id,
                 status="failed",
+                needs_human_review=isinstance(exc, SiteAccessError),
                 company_id=company_id,
                 company_name=request.company_name,
                 target_job=request.target_job,

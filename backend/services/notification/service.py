@@ -85,7 +85,7 @@ class NotificationService:
         self.user_repo = user_repo
         self.sub_repo = sub_repo
         self.email_provider = email_provider
-        self.crawler_service = crawler_service or CrawlerService(repository=job_repo)
+        self.crawler_service = crawler_service or CrawlerService(repository=job_repo, sub_repo=sub_repo)
         resolved_page_size = (
             int(job_page_size)
             if job_page_size is not None
@@ -111,6 +111,7 @@ class NotificationService:
         if not user:
             return []
         started = time.perf_counter()
+        employment_types = {value.casefold() for value in user.get("target_employment_type", [])}
         delivered_keys = self.user_repo.list_delivered_job_keys(user_id)
         matched: list[dict[str, Any]] = []
         seen_in_selection: set[tuple[str, str]] = set()
@@ -132,6 +133,8 @@ class NotificationService:
                 rows_scanned += 1
                 key = (job["company_id"], job["unique_key"])
                 if key in delivered_keys or key in seen_in_selection:
+                    continue
+                if employment_types and (job.get("employment_type") or "").casefold() not in employment_types:
                     continue
                 if not _matches_subscription(job, sub):
                     continue
@@ -164,7 +167,7 @@ class NotificationService:
 
         resolved_key = digest_key or default_digest_key()
         digest_id = make_digest_id(user_id, resolved_key)
-        if not user["is_active"]:
+        if not user["is_active"] or not user.get("notification_turned_on", True):
             return self._empty_digest(user, digest_id, resolved_key)
 
         existing = self.user_repo.get_digest(digest_id)
@@ -282,7 +285,7 @@ class NotificationService:
             for job in self.select_eligible_jobs_for_user(user["id"])
             if (job["company_id"], job["unique_key"]) in refs
         ]
-        if not jobs or not user["is_active"]:
+        if not jobs or not user["is_active"] or not user.get("notification_turned_on", True):
             return self._empty_digest(user, digest["id"], digest["scheduled_for"])
 
         dropped = refs - {(job.company_id, job.unique_key) for job in jobs}
@@ -348,7 +351,7 @@ class NotificationService:
         jobs: list[DigestJobItem],
     ) -> DigestDeliveryResult:
         digest_id = digest["id"]
-        if not jobs or not user["is_active"]:
+        if not jobs or not user["is_active"] or not user.get("notification_turned_on", True):
             return self._empty_digest(user, digest_id, digest["scheduled_for"])
         outbound = _render_digest_email(
             digest_id=digest_id,

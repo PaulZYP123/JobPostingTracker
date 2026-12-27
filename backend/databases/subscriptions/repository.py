@@ -79,7 +79,15 @@ class SubscriptionRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 execute_schema_file(cur, schema_file)
-                if not self.config.is_postgres:
+                if self.config.is_postgres:
+                    execute_schema_file(cur, schema_file.with_name("v6.postgres.sql"))
+                else:
+                    cur.execute("SHOW COLUMNS FROM companies")
+                    columns = {row["Field"] for row in cur.fetchall()}
+                    for name, kind in (("last_crawled_at", "BIGINT"), ("last_successful_job_count", "INT"),
+                                       ("last_crawl_status", "VARCHAR(32)")):
+                        if name not in columns:
+                            cur.execute(f"ALTER TABLE companies ADD COLUMN {name} {kind} NULL")
                     cur.execute("SHOW COLUMNS FROM companies LIKE 'human_review_needed'")
                     if cur.fetchone() is None:
                         cur.execute("ALTER TABLE companies ADD COLUMN human_review_needed BOOLEAN NOT NULL DEFAULT FALSE")
@@ -286,6 +294,21 @@ class SubscriptionRepository:
                 cur.execute("SELECT * FROM companies WHERE id = %s", (clean_id,))
                 row = cur.fetchone()
         return self._deserialize_company(row)
+
+    def record_access_failure(self, company_id: str) -> None:
+        """Flag a known site without changing inventory or the successful count."""
+        self.flag_human_review(company_id, crawl_status="failed")
+
+    def flag_human_review(self, company_id: str, *, crawl_status: str = "partial") -> None:
+        """Flag a known site for review without altering active jobs or last_successful_job_count."""
+        now = utc_now_unix()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """UPDATE companies SET human_review_needed=TRUE, last_crawl_status=%s,
+                       last_crawled_at=%s, updated_at=%s WHERE id=%s""",
+                    (crawl_status, now, now, company_id.strip().lower()),
+                )
 
     def update_company(
         self,

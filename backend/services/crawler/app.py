@@ -11,6 +11,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import PlainTextResponse, Response
 
 from databases.jobs.repository import JobRepository, MySQLConfig
+from databases.subscriptions.repository import SubscriptionRepository
 
 from .models import (
     CrawlRequest,
@@ -62,10 +63,14 @@ def _render_crawl_text(result: CrawlResponse) -> str:
     return "\n".join(lines) + "\n"
 
 
-def create_app(mysql_config: Optional[MySQLConfig] = None) -> FastAPI:
+def create_app(
+    mysql_config: Optional[MySQLConfig] = None,
+    sub_config: Optional[MySQLConfig] = None,
+) -> FastAPI:
     config = mysql_config or MySQLConfig.from_env()
     repository = JobRepository(config=config)
-    crawler_service = CrawlerService(repository=repository)
+    sub_repo = SubscriptionRepository(config=sub_config) if sub_config is not None else None
+    crawler_service = CrawlerService(repository=repository, sub_repo=sub_repo)
 
     app = FastAPI(
         title="JobPostingTracker Crawler Service (V2 Step 1)",
@@ -74,6 +79,7 @@ def create_app(mysql_config: Optional[MySQLConfig] = None) -> FastAPI:
         default_response_class=PrettyJSONResponse,
     )
     app.state.repository = repository
+    app.state.sub_repo = sub_repo
     app.state.crawler_service = crawler_service
 
     @app.get("/health")

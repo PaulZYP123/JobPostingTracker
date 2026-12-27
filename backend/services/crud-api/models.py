@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import re
 from typing import Any, Literal, Optional
-from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from databases.jobs.repository import normalize_string_list
+from services.site_access import UnsafeDestination, validate_url
 
 
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
@@ -34,18 +34,10 @@ def _validate_timezone(value: str) -> str:
 
 def _validate_career_url(value: str) -> str:
     cleaned = value.strip()
-    parsed = urlparse(cleaned)
-    host = parsed.hostname or ""
-    if (
-        parsed.scheme not in ("http", "https")
-        or parsed.username is not None
-        or parsed.port == 0
-        or "." not in host
-        or any(not label or label.startswith("-") or label.endswith("-")
-               or not label.replace("-", "").isalnum() for label in host.split("."))
-        or any(char.isspace() or char == "\\" for char in cleaned)
-    ):
-        raise ValueError("career_url must be a valid http:// or https:// URL with a domain")
+    try:
+        validate_url(cleaned)
+    except UnsafeDestination as exc:
+        raise ValueError("career_url must be a valid public http:// or https:// URL with a domain") from exc
     return cleaned
 
 

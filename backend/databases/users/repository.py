@@ -47,19 +47,26 @@ class UserRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 execute_schema_file(cur, schema_file)
-                if not self.config.is_postgres:
+                if self.config.is_postgres:
+                    execute_schema_file(cur, schema_file.with_name("v6.postgres.sql"))
+                else:
                     self._migrate_columns(cur)
 
     def _migrate_columns(self, cur: Any) -> None:
         cur.execute(
             """
-            SELECT COLUMN_NAME
+            SELECT COLUMN_NAME, IS_NULLABLE
             FROM INFORMATION_SCHEMA.COLUMNS
             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'
             """
         )
-        cols = {row["COLUMN_NAME"] for row in cur.fetchall()}
-        for column in ("target_titles", "locations"):
+        cols = {row["COLUMN_NAME"]: row["IS_NULLABLE"] for row in cur.fetchall()}
+        if "notification_turned_on" not in cols:
+            cur.execute("ALTER TABLE users ADD COLUMN notification_turned_on BOOLEAN NULL")
+        if cols.get("notification_turned_on") != "NO":
+            cur.execute("UPDATE users SET notification_turned_on = is_active WHERE notification_turned_on IS NULL")
+            cur.execute("ALTER TABLE users MODIFY notification_turned_on BOOLEAN NOT NULL DEFAULT TRUE")
+        for column in ("target_titles", "locations", "target_employment_type"):
             if column not in cols:
                 cur.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT NULL")
         if "last_notified_at" not in cols:
@@ -218,6 +225,10 @@ class UserRepository:
                 return
             last_id = rows[-1]["id"]
 
+    def _employment_types(self, values: Optional[Sequence[str]]) -> list[str] | str:
+        # An empty list means no employment-type restriction.
+        return normalize_string_list(values) if self.config.is_postgres else serialize_string_list(values)
+
     def create_user(
         self,
         *,
@@ -229,6 +240,8 @@ class UserRepository:
         new_subscriber_policy: str = "only_new",
         target_titles: Optional[Sequence[str]] = None,
         locations: Optional[Sequence[str]] = None,
+        target_employment_type: Optional[Sequence[str]] = None,
+        notification_turned_on: bool = True,
         connection: Any = None,
     ) -> dict[str, Any]:
         """Create a new user strictly; raises DuplicateUserError if ID or email exists."""
@@ -254,8 +267,9 @@ class UserRepository:
                     """
                     INSERT INTO users (
                         id, email, display_name, timezone, digest_hour,
-                        new_subscriber_policy, target_titles, locations, is_active, created_at, updated_at
-                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s)
+                        new_subscriber_policy, target_titles, locations, target_employment_type,
+                        notification_turned_on, is_active, created_at, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, %s, %s)
                     """,
                     (
                         resolved_id,
@@ -266,6 +280,8 @@ class UserRepository:
                         new_subscriber_policy,
                         serialize_string_list(target_titles),
                         serialize_string_list(locations),
+                        self._employment_types(target_employment_type),
+                        notification_turned_on,
                         ts,
                         ts,
                     ),
@@ -286,6 +302,8 @@ class UserRepository:
         is_active: Optional[bool] = None,
         target_titles: Optional[Sequence[str]] = None,
         locations: Optional[Sequence[str]] = None,
+        target_employment_type: Optional[Sequence[str]] = None,
+        notification_turned_on: Optional[bool] = None,
         connection: Any = None,
     ) -> Optional[dict[str, Any]]:
         """Update an existing user; returns None if not found, DuplicateUserError if email collides."""
@@ -324,6 +342,8 @@ class UserRepository:
                         new_subscriber_policy = %s,
                         target_titles = %s,
                         locations = %s,
+                        target_employment_type = %s,
+                        notification_turned_on = %s,
                         is_active = %s,
                         updated_at = %s
                     WHERE id = %s
@@ -336,6 +356,10 @@ class UserRepository:
                         new_policy,
                         serialize_string_list(target_titles) if target_titles is not None else existing["target_titles"],
                         serialize_string_list(locations) if locations is not None else existing["locations"],
+                        self._employment_types(target_employment_type) if target_employment_type is not None
+                        else existing["target_employment_type"],
+                        notification_turned_on if notification_turned_on is not None
+                        else existing["notification_turned_on"],
                         bool(is_active) if is_active is not None else bool(existing["is_active"]),
                         ts,
                         user_id,
@@ -562,6 +586,8 @@ class UserRepository:
     def _deserialize_user(row: dict[str, Any]) -> dict[str, Any]:
         item = dict(row)
         item["is_active"] = bool(item["is_active"])
+        item["notification_turned_on"] = bool(item["notification_turned_on"])
+        item["target_employment_type"] = normalize_string_list(item.get("target_employment_type"))
         item["target_titles"] = normalize_string_list(item.get("target_titles"))
         item["locations"] = normalize_string_list(item.get("locations"))
         return item

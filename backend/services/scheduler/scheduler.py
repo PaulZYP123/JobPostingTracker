@@ -169,7 +169,7 @@ class SchedulerService:
         created_count = 0
 
         for user in users:
-            if user["id"] not in subscribed:
+            if user["id"] not in subscribed or not user.get("notification_turned_on", True):
                 continue
             digest_id = make_digest_id(user["id"], resolved_key)
             task_key = f"notify:{user['id']}:{resolved_key}"

@@ -25,7 +25,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from databases.db import db_connection
-from databases.jobs.repository import JobRepository
+from databases.jobs.repository import JobRepository, normalize_string_list
 from databases.migration.migrate_mysql_to_postgres import (
     MIGRATION_SPECS,
     TableSpec,
@@ -80,6 +80,8 @@ def _compare_rows(
         for col in table.columns:
             sv = _normalize_cell(s_row[col], is_bool=col in bool_set)
             dv = _normalize_cell(d_row[col], is_bool=col in bool_set)
+            if col == "target_employment_type":
+                sv = normalize_string_list(sv)
             if sv != dv:
                 errors.append(
                     f"{table.name}[pk={pk}].{col}: mysql={sv!r} != postgres={dv!r}"

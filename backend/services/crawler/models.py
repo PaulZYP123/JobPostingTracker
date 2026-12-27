@@ -49,6 +49,11 @@ class CrawlRequest(BaseModel):
         default=False,
         description="Allow external LLM API fallback when deterministic parsing cannot extract a listing.",
     )
+    run_id: Optional[str] = Field(default=None, max_length=36)
+    blueprint_version: Optional[int] = Field(default=None, ge=1)
+    batch_number: int = Field(default=0, ge=0)
+    expected_checkpoint: Optional[dict[str, Any]] = None
+    batch_page_limit: Optional[int] = Field(default=None, ge=1, le=100)
 
     @field_validator("company_name", mode="before")
     @classmethod
@@ -145,6 +150,21 @@ class CrawlResponse(BaseModel):
 
     crawl_run_id: str
     status: str
+    needs_human_review: bool = False
+    staged_jobs: list[dict[str, Any]] = Field(default_factory=list)
+    source_evidence: dict[str, Any] = Field(default_factory=dict)
+    reported_total: int | None = None
+    paging_controls: dict[str, Any] = Field(default_factory=dict)
+    blueprint_version: int | None = None
+    batch_number: int = 0
+    pages_fetched: int = 0
+    stop_reason: str | None = None
+    verification_outcome: str | None = None
+    verification_reason: str | None = None
+    verification_reasons: list[str] = Field(default_factory=list)
+    continuation_queued: bool = False
+    next_request: dict[str, Any] | None = None
+    deduplicated: bool = False
     company_id: str
     company_name: list[str]
     target_job: list[str] = Field(default_factory=list)

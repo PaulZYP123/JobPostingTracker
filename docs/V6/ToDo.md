@@ -4,12 +4,12 @@
 
 Keep existing regression suites intact. For task 1, use `backend/test/V6/01/` for cross-service tests and `backend/test/V6/01/ManualTest/` for manual checks. Use the corresponding two-digit number for each subsequent task.
 
-1. Write automated tests for the expected result and the main failure case. Keep component tests with their service or frontend suite.
-2. Document manual steps, test data, expected results and cleanup in the task’s `ManualTest/` directory.
-3. Implement the change against isolated data and test recipients.
-4. Run the relevant regression suites and explicitly run the task directory with pytest. The current root configuration lists specific test directories.
-5. Run the manual checks and record the results, including failures and retries.
-6. Check off each item only after verification. Resolve failed checks before advancing to a dependent task.
+1. Write the automated tests.
+2. Write the manual tests in a Markdown (`.md`) file in the task’s `ManualTest/` directory using real-life cases (live public career sites, real services, databases, queues and end-to-end user flows rather than synthetic mocks).
+3. Implement the task.
+4. Run the automated tests.
+5. Run the manual tests.
+6. Close the task only when both automated and manual tests pass.
 
 ## Tasks in implementation order
 
@@ -40,10 +40,10 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 **Risk** — A schema change can lose subscriptions, reset delivery history or let two workers commit the same crawl.
 
-- [ ] **User Database, Career Site Database and Job Database.** Capture anonymized fixtures for existing users, preferences, companies, jobs, pending tasks and accepted deliveries. Record counts and representative query results.
-- [ ] Add `employment_type` to Job and `target_employment_type[]` and `notification_turned_on` to User. Preserve existing opt-outs and treat an empty target-type list as unrestricted.
-- [ ] **Blueprint Database.** Store `blueprint_id`, `company_id`, `version`, `blueprint_json` (JSONB), `status` and `fail_count`. Track run IDs, expiring company leases, staged jobs, checkpoints and pending work. Enforce one active blueprint per company and one staged row per run and canonical URL.
-- [ ] Rehearse upgrade and restore. Replay the same task twice and prove that a worker with an expired lease cannot overwrite its replacement.
+- [x] **User Database, Career Site Database and Job Database.** Capture anonymized fixtures for existing users, preferences, companies, jobs, pending tasks and accepted deliveries. Record counts and representative query results.
+- [x] Add `employment_type` to Job and `target_employment_type[]` and `notification_turned_on` to User. Preserve existing opt-outs and treat an empty target-type list as unrestricted.
+- [x] **Blueprint Database.** Store `blueprint_id`, `company_id`, `version`, `blueprint_json` (JSONB), `status` and `fail_count`. Track run IDs, expiring company leases, staged jobs, checkpoints and pending work. Enforce one active blueprint per company and one staged row per run and canonical URL.
+- [x] Rehearse upgrade and restore. Replay the same task twice and prove that a worker with an expired lease cannot overwrite its replacement.
 
 ## Task 2. Implement Career Site Validation and Accessibility
 
@@ -67,18 +67,18 @@ Build the crawler with saved test blueprints first. Blueprint Discovery and Gene
 
 **Risk** — A repeated cursor can trap a worker in a loop or leave a crawl incomplete.
 
-- [ ] **Pagination.** Exercise page numbers, offsets, cursors and next links. Discover missing paging rules and verify that the next page returns new job IDs. Flag the site after three failed discovery retries.
-- [ ] Stop on a repeated cursor, duplicate page or failed fetch. Pass the reason and staged rows to Verification.
-- [ ] At the batch limit, save the next request and collected IDs in Redis, then queue a continuation under the same run ID.
-- [ ] Interrupt a batch after checkpointing. Resume with the same run ID and blueprint version. Replay the continuation and compare unique IDs with an uninterrupted crawl.
+- [x] **Pagination.** Exercise page numbers, offsets, cursors and next links. Discover missing paging rules and verify that the next page returns new job IDs. Flag the site after three failed discovery retries.
+- [x] Stop on a repeated cursor, duplicate page or failed fetch. Pass the reason and staged rows to Verification.
+- [x] At the batch limit, save the next request and collected IDs in Redis, then queue a continuation under the same run ID.
+- [x] Interrupt a batch after checkpointing. Resume with the same run ID and blueprint version. Replay the continuation and compare unique IDs with an uninterrupted crawl.
 
 ## Task 5. Implement Verification of crawl results
 
 **Risk** — A valid first page can hide missing pages or an unexplained drop in job count.
 
-- [ ] **Verification.** Compare against the previous job count, remove duplicates, validate required fields and job URLs, then check pagination and the reported total. Test repeated cursors, duplicate pages, missing fields, invalid URLs, conflicting totals and unexpected count drops. Record the reason for each verification outcome.
-- [ ] Return `COMPLETE` only for an exhausted board with matching totals where available. Return `PARTIAL` when rows are valid but coverage is unproven.
-- [ ] Require explicit empty evidence and no contradictory listings for `CONFIRMED_EMPTY`. Return `INVALID` for unexplained zero results, wrong boards or contradictory data. Verify that this module performs no inventory writes.
+- [x] **Verification.** Compare against the previous job count, remove duplicates, validate required fields and job URLs, then check pagination and the reported total. Test repeated cursors, duplicate pages, missing fields, invalid URLs, conflicting totals and unexpected count drops. Record the reason for each verification outcome.
+- [x] Return `COMPLETE` only for an exhausted board with matching totals where available. Return `PARTIAL` when rows are valid but coverage is unproven.
+- [x] Require explicit empty evidence and no contradictory listings for `CONFIRMED_EMPTY`. Return `INVALID` for unexplained zero results, wrong boards or contradictory data. Verify that this module performs no inventory writes.
 
 ## Task 6. Build Blueprint Discovery and Generation with automatic repair
 

@@ -27,6 +27,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from databases.db import DatabaseConfig, db_connection, execute_schema_file
+from databases.jobs.repository import normalize_string_list
 
 
 @dataclass(frozen=True)
@@ -41,8 +42,11 @@ class TableSpec:
         """Supply defaults for columns missing from pre-V5 MySQL databases."""
         defaults = {
             "subscriptions": {"target_locations": "NULL"},
-            "users": {"target_titles": "NULL", "locations": "NULL"},
-            "companies": {"human_review_needed": "0"},
+            "users": {"target_titles": "NULL", "locations": "NULL",
+                      "notification_turned_on": "is_active", "target_employment_type": "NULL"},
+            "jobs": {"employment_type": "NULL"},
+            "companies": {"human_review_needed": "0", "last_crawled_at": "NULL",
+                          "last_successful_job_count": "NULL", "last_crawl_status": "NULL"},
         }.get(self.name)
         if not defaults:
             return ", ".join(self.columns)
@@ -164,12 +168,14 @@ MIGRATION_SPECS: tuple[DatabaseMigrationSpec, ...] = (
                     "is_active",
                     "last_notified_at",
                     "target_titles",
+                    "target_employment_type",
+                    "notification_turned_on",
                     "locations",
                     "created_at",
                     "updated_at",
                 ),
                 pk_columns=("id",),
-                bool_columns=("is_active",),
+                bool_columns=("is_active", "notification_turned_on"),
             ),
             TableSpec(
                 name="notification_digests",
@@ -209,6 +215,9 @@ MIGRATION_SPECS: tuple[DatabaseMigrationSpec, ...] = (
                     "name",
                     "career_url",
                     "human_review_needed",
+                    "last_crawled_at",
+                    "last_successful_job_count",
+                    "last_crawl_status",
                     "is_active",
                     "created_at",
                     "updated_at",
@@ -314,6 +323,8 @@ def _convert_row(row: dict[str, Any], table: TableSpec) -> tuple[Any, ...]:
     values: list[Any] = []
     for col in table.columns:
         val = row[col]
+        if col == "target_employment_type":
+            val = normalize_string_list(val)
         if col in bool_set and val is not None:
             val = bool(val)
         values.append(val)
@@ -397,6 +408,8 @@ def migrate_all(
         with db_connection(dst_cfg) as dst_conn:
             with dst_conn.cursor() as dst_cur:
                 execute_schema_file(dst_cur, spec.postgres_schema_path)
+                if spec.logical_name in {"users", "subscriptions", "jobs"}:
+                    execute_schema_file(dst_cur, spec.postgres_schema_path.with_name("v6.postgres.sql"))
 
                 if truncate_target:
                     for table in reversed(spec.tables):

@@ -60,6 +60,12 @@ class CrawlTaskPayload(BaseModel):
     schedule_date: Optional[str] = None
     max_jobs: Optional[int] = None
     simulate_transient_failures: int = Field(default=0, ge=0, le=3)
+    task_type: str = "crawl"
+    run_id: Optional[str] = None
+    blueprint_version: Optional[int] = None
+    batch_number: int = Field(default=0, ge=0)
+    expected_checkpoint: Optional[dict[str, Any]] = None
+    batch_page_limit: Optional[int] = Field(default=None, ge=1, le=100)
 
 
 class NotificationTaskPayload(BaseModel):
@@ -92,7 +98,9 @@ def create_app(
     provider = email_provider or build_default_provider(DEFAULT_OUTBOX_DIR)
     resolved_dispatcher: TaskDispatcher = dispatcher or CloudTasksDispatcher(config=ct_cfg)
 
-    resolved_crawler = crawler_service or CrawlerService(repository=job_repo)
+    resolved_crawler = crawler_service or CrawlerService(
+        repository=job_repo, sub_repo=sub_repo, dispatcher=resolved_dispatcher
+    )
     notification_service = NotificationService(
         job_repo=job_repo,
         user_repo=user_repo,
@@ -285,6 +293,13 @@ def create_app(
             flush=True,
         )
 
+        if (existing_audit and existing_audit["status"] == "failed"
+                and existing_audit["crawl_status"] == "needs_human_review"):
+            return {
+                "status": "failed", "needs_human_review": True, "deduplicated": True,
+                "task_key": payload.task_key, "crawl_run_id": existing_audit["crawl_run_id"],
+            }
+
         # Idempotent short-circuit if a prior delivery of this exact task_key already completed
         if existing_audit and existing_audit.get("status") == "completed":
             elapsed_ms = int((time.monotonic() - started_mono) * 1000)
@@ -339,10 +354,66 @@ def create_app(
                 website=payload.website,
                 target_job=payload.target_job,
                 max_jobs=payload.max_jobs,
+                run_id=payload.run_id,
+                blueprint_version=payload.blueprint_version,
+                batch_number=payload.batch_number,
+                expected_checkpoint=payload.expected_checkpoint,
+                batch_page_limit=payload.batch_page_limit,
             ),
             scheduled=True,
         )
         elapsed_ms = int((time.monotonic() - started_mono) * 1000)
+
+        if result.deduplicated:
+            return {
+                "status": "skipped_already_completed",
+                "deduplicated": True,
+                "task_key": payload.task_key,
+                "crawl_run_id": result.crawl_run_id,
+                "crawl_status": result.status,
+                "batch_number": result.batch_number,
+                "retry_count": x_cloudtasks_taskretrycount,
+                "queue_delay_seconds": queue_delay_seconds,
+                "execution_duration_ms": elapsed_ms,
+            }
+
+        if result.continuation_queued:
+            _audit_update(
+                "crawl",
+                payload.task_key,
+                status_value="completed",
+                retry_count=x_cloudtasks_taskretrycount,
+                crawl_run_id=result.crawl_run_id,
+                crawl_status="running",
+            )
+            return {
+                "status": "continued",
+                "deduplicated": False,
+                "continuation_queued": True,
+                "task_key": payload.task_key,
+                "crawl_run_id": result.crawl_run_id,
+                "crawl_status": result.status,
+                "blueprint_version": result.blueprint_version,
+                "batch_number": result.batch_number,
+                "pages_fetched": result.pages_fetched,
+                "stop_reason": result.stop_reason,
+                "retry_count": x_cloudtasks_taskretrycount,
+                "queue_delay_seconds": queue_delay_seconds,
+                "execution_duration_ms": elapsed_ms,
+            }
+
+        if result.status == "failed" and result.needs_human_review:
+            # The fetcher already exhausted its attempts or rejected an unsafe site.
+            # Acknowledge this delivery while retaining a failed audit for review.
+            _audit_update(
+                "crawl", payload.task_key, status_value="failed",
+                retry_count=x_cloudtasks_taskretrycount, error_message=result.error_message,
+                crawl_run_id=result.crawl_run_id, crawl_status="needs_human_review",
+            )
+            return {
+                "status": "failed", "needs_human_review": True, "deduplicated": False,
+                "task_key": payload.task_key, "crawl_run_id": result.crawl_run_id,
+            }
 
         if result.status == "failed":
             final_attempt = (x_cloudtasks_taskretrycount + 1) >= cfg.max_attempts
@@ -378,9 +449,12 @@ def create_app(
         return {
             "status": "completed",
             "deduplicated": False,
+            "continuation_queued": False,
             "task_key": payload.task_key,
             "crawl_run_id": result.crawl_run_id,
             "crawl_status": result.status,
+            "stop_reason": result.stop_reason,
+            "pages_fetched": result.pages_fetched,
             "discovered_count": result.discovered_count,
             "created_count": result.created_count,
             "retry_count": x_cloudtasks_taskretrycount,

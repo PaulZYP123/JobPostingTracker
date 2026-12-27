@@ -228,7 +228,9 @@ class JobRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 execute_schema_file(cur, schema_file)
-                if not self.config.is_postgres:
+                if self.config.is_postgres:
+                    execute_schema_file(cur, schema_file.with_name("v6.postgres.sql"))
+                else:
                     self._migrate_columns(cur)
 
     def _migrate_columns(self, cur: Any) -> None:
@@ -242,6 +244,8 @@ class JobRepository:
         )
         cols = {row["COLUMN_NAME"]: row["DATA_TYPE"].lower() for row in cur.fetchall()}
 
+        if "employment_type" not in cols:
+            cur.execute("ALTER TABLE jobs ADD COLUMN employment_type VARCHAR(100) NULL")
         if "target_job" not in cols:
             cur.execute("ALTER TABLE jobs ADD COLUMN target_job TEXT NOT NULL AFTER company_name")
             cur.execute("UPDATE jobs SET target_job = '[]' WHERE target_job = '' OR target_job IS NULL")
@@ -294,6 +298,8 @@ class JobRepository:
                 cur.execute("DELETE FROM jobs")
                 cur.execute("DELETE FROM raw_snapshots")
                 cur.execute("DELETE FROM crawl_runs")
+                if self.config.is_postgres:
+                    cur.execute("DELETE FROM blueprints")
 
     def start_crawl_run(
         self,
@@ -350,7 +356,7 @@ class JobRepository:
                         extraction_failed_count = %s,
                         error_message = %s
                     WHERE id = %s
-                    """,
+                    """ + (" AND blueprint_version IS NULL" if self.config.is_postgres else ""),
                     (
                         status,
                         strategy_used,

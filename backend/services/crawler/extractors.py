@@ -20,6 +20,7 @@ import httpx
 from bs4 import BeautifulSoup
 
 from databases.jobs.repository import to_unix_timestamp
+from services.site_access import SiteAccessError, SiteClient, validate_url
 
 from . import workday
 from .models import ExtractedJob
@@ -527,40 +528,42 @@ class CareerSiteFetcher:
         self.ats_only = ats_only
 
     def discover(self, website: str, max_jobs: Optional[int] = None) -> DiscoveryResult:
-        client = self._external_client or httpx.Client(
-            headers=DEFAULT_HEADERS,
-            follow_redirects=True,
-            timeout=self.timeout_seconds,
-        )
-        close_after = self._external_client is None
-        try:
-            return self._discover_with_client(client, website, max_jobs=max_jobs)
-        finally:
-            if close_after:
-                client.close()
+        validate_url(website)
+        if isinstance(self._external_client, SiteClient):
+            client = self._external_client
+            return self.discover_approved(client, client.get(website), max_jobs=max_jobs)
 
-    def _discover_with_client(
+        transport = None
+        if self._external_client is not None:
+            # V5 Workday fixtures provide just the CXS POST replies. Only accept
+            # an in-memory transport here, never a client with network mounts.
+            transport = getattr(self._external_client, "_transport", None)
+            if not isinstance(transport, httpx.MockTransport):
+                raise TypeError("Use SiteClient for network access to career sites")
+            board = detect_ats_from_url(website)
+            if board and board[0] == "workday":
+                with httpx.Client(transport=transport, trust_env=False) as offline:
+                    return self._fetch_ats(offline, *board, max_jobs=max_jobs)
+        with SiteClient(headers=DEFAULT_HEADERS, timeout=self.timeout_seconds, transport=transport) as client:
+            return self.discover_approved(client, client.get(website), max_jobs=max_jobs)
+
+    def discover_approved(
         self,
-        client: httpx.Client,
-        website: str,
+        client: SiteClient,
+        response: httpx.Response,
         max_jobs: Optional[int] = None,
+        *,
+        follow_careers: bool = True,
     ) -> DiscoveryResult:
-        # 1. Check if URL itself is a known ATS board.
-        direct_ats = detect_ats_from_url(website)
-        if direct_ats:
-            ats_type, slug, extra = direct_ats
-            return self._fetch_ats(client, ats_type, slug, extra, max_jobs=max_jobs)
-
-        # 2. Fetch the target webpage HTML.
-        response = client.get(website)
+        """Use the approved response and its final URL, including after redirects."""
         response.raise_for_status()
         final_url = str(response.url)
-
-        # Maybe it redirected straight to an ATS board!
-        redirected_ats = detect_ats_from_url(final_url)
-        if redirected_ats:
-            ats_type, slug, extra = redirected_ats
-            return self._fetch_ats(client, ats_type, slug, extra, max_jobs=max_jobs)
+        board = detect_ats_from_url(final_url)
+        if board:
+            if (board[0] == "greenhouse" and response.url.host == "boards-api.greenhouse.io"
+                    and response.url.path.endswith("/jobs")):
+                return self._build_ats_candidates("greenhouse", response.json()["jobs"], max_jobs=max_jobs)
+            return self._fetch_ats(client, *board, max_jobs=max_jobs)
 
         html = response.text
         soup = BeautifulSoup(html, "html.parser")
@@ -579,10 +582,12 @@ class CareerSiteFetcher:
 
         # 5. If this looks like a root homepage (path '/'), follow an obvious Careers/Jobs link once.
         parsed_final = urlparse(final_url)
-        if parsed_final.path in ("", "/"):
+        if follow_careers and parsed_final.path in ("", "/"):
             careers_url = find_careers_page_link(soup, final_url)
             if careers_url and normalize_url(careers_url) != normalize_url(final_url):
-                return self._discover_with_client(client, careers_url, max_jobs=max_jobs)
+                return self.discover_approved(
+                    client, client.get(careers_url), max_jobs=max_jobs, follow_careers=False
+                )
 
         if self.ats_only:
             return DiscoveryResult(
@@ -633,6 +638,8 @@ class CareerSiteFetcher:
                         parser_hint="generic_html",
                     )
                 )
+            except SiteAccessError:
+                raise
             except Exception as exc:
                 had_fetch_error = True
                 warnings.append(f"Failed fetching {link}: {exc}")
