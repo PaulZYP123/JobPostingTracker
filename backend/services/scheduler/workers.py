@@ -49,6 +49,13 @@ class CrawlWorker:
                 website=payload["website"],
                 target_job=payload.get("target_job") or [],
                 max_jobs=payload.get("max_jobs"),
+                run_id=payload.get("run_id"),
+                blueprint_version=payload.get("blueprint_version"),
+                batch_number=payload.get("batch_number", 0),
+                expected_checkpoint=payload.get("expected_checkpoint"),
+                partial_retry=payload.get("partial_retry", 0),
+                batch_page_limit=payload.get("batch_page_limit"),
+                **{key: payload[key] for key in ("discover_blueprint", "reconcile") if key in payload},
             )
             result = self.crawler_service.crawl_company(req, scheduled=True)
         except Exception as exc:

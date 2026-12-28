@@ -138,6 +138,10 @@ Use [Cloud Run autoscaling](https://cloud.google.com/run/docs/about-instance-aut
 
 ## 8. Cloud SQL and Redis recovery
 
+Use the [Task 12 rehearsal](../../backend/test/V6/12/ManualTest/README.md) for the staging commands and evidence. Apply the additive users and sites migrations before starting the new consumers. Keep both `stream_write_receipts` tables during rollback. The previous revision can ignore them.
+
+Each successful PostgreSQL CRUD write stores its response in the same database transaction as the primary mutation. A reclaimed request can reuse that response for 24 hours if the consumer died between commit and Redis completion. The receipt contains application data and needs the same access controls as the source tables. Expired receipts are removed in batches on successful writes. Treat older pending operations as requiring reconciliation before replay. Profile edits that also change subscriptions span separate databases. Verify both records after an interruption because the transaction covers only one database.
+
 1. Restore a Cloud SQL backup to an isolated instance. Compare row counts, sequences, indexes, blueprint versions, active jobs, session records and delivery timestamps. Verify compatibility with the previous application revision.
 2. Restart a consumer during a write. Reclaim pending messages, deduplicate the operation and verify the response reaches only its caller. Simulate Redis checkpoint expiry and compare the resumed crawl with a clean run.
 3. Rehearse rollback by pausing dispatch, draining in-flight work and reverting application revisions against the compatible schema. Resume from recorded slots. For data loss, isolate writers and reconcile deliveries and changes since the backup before reopening writes.

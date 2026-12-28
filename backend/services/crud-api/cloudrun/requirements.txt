@@ -1,0 +1,12 @@
+Django==5.2.20
+djangorestframework==3.18.3
+google-cloud-tasks==2.26.0
+google-auth[requests]>=2.38,<3
+gunicorn==23.0.0
+psycopg[binary,pool]==3.3.10
+redis==5.3.1
+pydantic==2.14.4
+httpx==0.29.0
+beautifulsoup4>=4.13,<5
+python-dotenv>=1.1,<2
+PyMySQL>=1.1,<2

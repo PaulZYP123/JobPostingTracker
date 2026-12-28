@@ -1,0 +1,54 @@
+{
+  "hits": 6,
+  "hit_rate": 0.75,
+  "runs": [
+    {
+      "layout": "card",
+      "version": 1,
+      "generator_calls": 0,
+      "hit": true
+    },
+    {
+      "layout": "card",
+      "version": 1,
+      "generator_calls": 0,
+      "hit": true
+    },
+    {
+      "layout": "new",
+      "version": 2,
+      "generator_calls": 1,
+      "hit": false
+    },
+    {
+      "layout": "new",
+      "version": 2,
+      "generator_calls": 0,
+      "hit": true
+    },
+    {
+      "layout": "new",
+      "version": 2,
+      "generator_calls": 0,
+      "hit": true
+    },
+    {
+      "layout": "latest",
+      "version": 3,
+      "generator_calls": 1,
+      "hit": false
+    },
+    {
+      "layout": "latest",
+      "version": 3,
+      "generator_calls": 0,
+      "hit": true
+    },
+    {
+      "layout": "latest",
+      "version": 3,
+      "generator_calls": 0,
+      "hit": true
+    }
+  ]
+}

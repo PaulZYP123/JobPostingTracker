@@ -1,7 +1,8 @@
-"""V5 Company Discovery workflow coordinating Agent A, Agent B, and Career Site CRUD."""
+"""Company Discovery workflow coordinating Agent A, Agent B, and Career Site CRUD."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import threading
@@ -15,6 +16,7 @@ import httpx
 from databases.normalization import clean_company_display_name, clean_url_for_storage
 from databases.subscriptions.repository import DuplicateCompanyError, SubscriptionRepository
 from databases.users.repository import UserRepository
+from discovery_queue import Operations
 from models import _validate_career_url
 from services.agent.models import (
     ExistingSiteCheckRequest,
@@ -130,7 +132,7 @@ class DiscoveryTaskStore:
 
 
 class DiscoveryWorkflow:
-    """Executes V5 manual and automatic company discovery with user confirmation."""
+    """Executes manual and automatic company discovery with user confirmation."""
 
     def __init__(
         self,
@@ -140,6 +142,7 @@ class DiscoveryWorkflow:
         agent_client: Optional[DiscoveryAgentClient] = None,
         redis_client: Any = None,
         max_workers: int = 4,
+        operations: Optional[Operations] = None,
     ) -> None:
         self.user_repo = user_repo
         self.sub_repo = sub_repo
@@ -148,7 +151,9 @@ class DiscoveryWorkflow:
         else:
             agent_url = os.getenv("AGENT_SERVICE_URL", "").strip()
             self.agent_client = HTTPAgentClient(agent_url) if agent_url else LocalAgentClient()
-        self.store = DiscoveryTaskStore(redis_client=redis_client)
+        if operations is None and os.getenv("DISCOVERY_QUEUE"):
+            operations = Operations(sub_repo.config)
+        self.store = operations or DiscoveryTaskStore(redis_client=redis_client)
         self._executor = ThreadPoolExecutor(
             max_workers=max(1, max_workers), thread_name_prefix="jobalerts-discovery"
         )
@@ -159,6 +164,7 @@ class DiscoveryWorkflow:
         user_id: str,
         name: Any,
         url: Any = None,
+        operation_key: Optional[str] = None,
     ) -> tuple[int, dict[str, Any]]:
         if not isinstance(name, str) or not name.strip() or len(name.strip()) > 200:
             return 422, {"detail": "Provide a non-empty company name up to 200 characters."}
@@ -173,6 +179,9 @@ class DiscoveryWorkflow:
                 return 422, {"detail": str(exc)}
 
         task_id = f"disc_{uuid.uuid4().hex[:16]}"
+        if operation_key and isinstance(self.store, Operations):
+            scope = json.dumps([user_id, operation_key]).encode()
+            task_id = "disc_" + hashlib.sha256(scope).hexdigest()[:32]
         now = int(time.time())
         task: dict[str, Any] = {
             "id": task_id,
@@ -186,8 +195,12 @@ class DiscoveryWorkflow:
             "created_at": now,
             "updated_at": now,
         }
-        self.store.save(task)
-        self._executor.submit(self._run_task, task_id)
+        if isinstance(self.store, Operations):
+            if not self.store.create(task):
+                return 409, {"detail": "Discovery key already used for different input"}
+        else:
+            self.store.save(task)
+            self._executor.submit(self._run_task, task_id)
         payload: dict[str, Any] = {
             "id": task_id,
             "name": clean_name,

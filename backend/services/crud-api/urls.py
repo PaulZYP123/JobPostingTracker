@@ -23,6 +23,10 @@ from routing import build_urlpatterns
 
 def _build_default_stream_transport() -> StreamTransport:
     redis_url = os.getenv("REDIS_URL", "redis://127.0.0.1:6379/0").strip()
+    if os.getenv("K_SERVICE"):
+        transport = RedisStreamTransport(redis_url=os.environ["REDIS_URL"])
+        transport.ping()
+        return transport
     if redis_url.startswith("memory://"):
         return InMemoryStreamTransport()
     try:
@@ -39,8 +43,17 @@ def _build_default_stream_transport() -> StreamTransport:
 
 user_repo = UserRepository()
 sub_repo = SubscriptionRepository()
-stream_transport = _build_default_stream_transport()
-stream_bridge = RedisStreamBridge(transport=stream_transport)
+direct = os.getenv("CRUD_DISPATCH") == "direct"
+if direct:
+    from direct_bridge import DirectBridge
+
+    if not all(os.getenv(k) for k in ("DISCOVERY_QUEUE", "DISCOVERY_URL", "DISCOVERY_INVOKER")):
+        raise RuntimeError("Direct dispatch requires queued discovery")
+    stream_transport = None
+    stream_bridge = DirectBridge()
+else:
+    stream_transport = _build_default_stream_transport()
+    stream_bridge = RedisStreamBridge(transport=stream_transport)
 discovery_workflow = DiscoveryWorkflow(
     user_repo=user_repo,
     sub_repo=sub_repo,
@@ -51,7 +64,7 @@ atexit.register(discovery_workflow.close)
 stream_handler = build_stream_operation_handler(
     user_repo=user_repo,
     sub_repo=sub_repo,
-    stream_backend_name=stream_transport.backend_name,
+    stream_backend_name=stream_bridge.backend_name if direct else stream_transport.backend_name,
     wait_timeout_seconds=stream_bridge.wait_timeout_seconds,
     gateway_deadline_seconds=stream_bridge.gateway_deadline_seconds,
     discovery_workflow=discovery_workflow,
@@ -66,7 +79,9 @@ embedded_worker_enabled = os.getenv("ADAPTER_EMBEDDED_WORKER", "true").strip().l
     "off",
 )
 stream_worker = None
-if embedded_worker_enabled:
+if direct:
+    stream_bridge.handler = stream_handler
+elif embedded_worker_enabled:
     stream_worker = AdapterStreamWorker(
         transport=stream_transport,
         handler=stream_handler,

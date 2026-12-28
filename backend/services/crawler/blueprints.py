@@ -1,6 +1,8 @@
 """Execute one page of a declarative, versioned career-site rule."""
 from __future__ import annotations
 
+from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 import json
 import re
 from typing import Literal
@@ -12,13 +14,28 @@ from bs4 import BeautifulSoup
 from defusedxml import ElementTree
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from databases.jobs.repository import to_unix_timestamp
 from services.site_access import validate_url
 from . import workday
 from .extractors import (CareerSiteFetcher, DeterministicExtractor, detect_ats_from_url,
-                         extract_json_ld_job_postings)
+                         discover_ats_in_html, extract_json_ld_job_postings)
 from .models import ExtractedJob
 from .rendering import render
-from .utils import normalize_url
+from .utils import normalize_url, normalize_url_key
+
+
+@contextmanager
+def _scoped_client(client, rule):
+    hook = lambda request: rule.scoped(str(request.url))
+    hooks = client.event_hooks["request"]
+    hooks.append(hook)
+    try:
+        yield
+    finally:
+        try:
+            hooks.remove(hook)
+        except ValueError:
+            pass
 
 
 class PaginationConfig(BaseModel):
@@ -46,7 +63,7 @@ class Blueprint(BaseModel):
     max_pages: int = Field(ge=1, le=100)
     endpoint: str | None = None
     selector: str | None = None
-    fields: dict[Literal["title", "url", "id", "location", "employment_type"], str] = Field(default_factory=dict)
+    fields: dict[Literal["title", "url", "id", "location", "locations", "qualifications", "employment_type"], str] = Field(default_factory=dict)
     assignment: str | None = Field(default=None, pattern=r"^[a-zA-Z_$][\w$]*(\.[a-zA-Z_$][\w$]*)*$")
     url_prefix: str | None = Field(default=None, min_length=1)
     items: str = ""
@@ -174,6 +191,44 @@ def feed_rows(content):
             yield row
 
 
+def _publication_time(raw):
+    if not raw:
+        return None
+    try:
+        stamp = to_unix_timestamp(raw)
+        if stamp is not None:
+            return stamp
+        return to_unix_timestamp(parsedate_to_datetime(raw))
+    except (ValueError, TypeError, OverflowError, OSError):
+        return None
+
+
+def _board_dates(page, jobs):
+    """Reuse the approved board HTML. Only accept unambiguous card-to-job matches."""
+    keys = {normalize_url_key(job.canonical_url) for job in jobs}
+    dates = {}
+    soup = BeautifulSoup(page.text, "html.parser")
+    for card in soup.select("li, article, [itemtype$='/JobPosting']"):
+        times = card.select(".listing-posted time[datetime], [itemprop='datePosted']")
+        if not times:
+            continue
+        matches = set()
+        for link in card.select("a[href]"):
+            try:
+                key = normalize_url_key(link["href"], base_url=str(page.url))
+            except ValueError:
+                continue
+            if key in keys:
+                matches.add(key)
+        if len(matches) == 1:
+            key = matches.pop()
+            for tag in times:
+                stamp = _publication_time(tag.get("datetime") or tag.get("content"))
+                if stamp is not None:
+                    dates.setdefault(key, set()).add(stamp)
+    return {key: next(iter(values)) for key, values in dates.items() if len(values) == 1}
+
+
 def mapped_job(row, fields, base, prefix=None):
     required = {"title", "id"} if prefix else {"title", "url"}
     values = {name: path(row, key, optional=(name not in required)) for name, key in fields.items()}
@@ -211,7 +266,7 @@ def _ats_endpoint(board, rule, explicit_endpoint):
     return rule.scoped(api)
 
 
-def _parse_non_ats_response(rule, response, site_url, client):
+def _parse_non_ats_response(rule, response, site_url, client, *, prefetched_responses=None, board_page=None):
     base = str(response.url)
     evidence = {"url": base, "site_url": site_url, "type": rule.type,
                 "rendered": rule.render, "max_pages": rule.max_pages}
@@ -223,10 +278,21 @@ def _parse_non_ats_response(rule, response, site_url, client):
             fields = rule.fields or {"title": "title", "url": "link"}
             if not rule.fields and ("guid" in row or "id" in row):
                 fields["id"] = "guid" if "guid" in row else "id"
-            jobs.append(mapped_job(row, fields, base))
+            job = mapped_job(row, fields, base)
+            job.posted_at = _publication_time(row.get("pubDate") or row.get("published") or row.get("date"))
+            jobs.append(job)
+        if board_page is not None and board_page is not response and any(j.posted_at is None for j in jobs):
+            dates = _board_dates(board_page, jobs)
+            for job in jobs:
+                if job.posted_at is None:
+                    job.posted_at = dates.get(normalize_url_key(job.canonical_url))
     else:
         if rule.type != "json_api":
-            html = render(response, rule, client) if rule.render else response.text
+            html = (
+                render(response, rule, client, prefetched_responses=prefetched_responses)
+                if rule.render
+                else response.text
+            )
             soup = BeautifulSoup(html, "html.parser")
         if rule.type in ("json_api", "embedded_json"):
             if rule.type == "embedded_json":
@@ -304,7 +370,8 @@ def _parse_non_ats_response(rule, response, site_url, client):
                 source_evidence=evidence, reported_total=total, paging_controls=controls)
 
 
-def _parse_ats_page(rule, provider, slug, extra, endpoint, site_url, client, *, offset=0, page_response=None):
+def _parse_ats_page(rule, provider, slug, extra, endpoint, site_url, client, *,
+                    offset=0, page_response=None, prefetched_responses=None):
     evidence = {"url": endpoint, "site_url": site_url, "type": rule.type,
                 "rendered": rule.render, "max_pages": rule.max_pages,
                 "board": slug, "provider": provider, "board_extra": extra}
@@ -322,7 +389,16 @@ def _parse_ats_page(rule, provider, slug, extra, endpoint, site_url, client, *, 
                 raise ValueError("Unmapped ATS listing")
             jobs.append(extractor._extract_workday(item, workday.posting_url(board_url, item)))
     else:
-        response = page_response if page_response is not None else client.get(endpoint)
+        if page_response is not None:
+            response = page_response
+        elif prefetched_responses is not None and endpoint in prefetched_responses:
+            response = prefetched_responses[endpoint]
+            rule.scoped(str(response.url))
+        else:
+            response = client.get(endpoint)
+            if prefetched_responses is not None:
+                prefetched_responses[endpoint] = response
+                prefetched_responses[str(response.url)] = response
         if response.url.path != httpx.URL(endpoint).path or response.url.host != httpx.URL(endpoint).host:
             raise ValueError("ATS response outside selected board")
         evidence["url"] = str(response.url)
@@ -347,34 +423,41 @@ def _parse_ats_page(rule, provider, slug, extra, endpoint, site_url, client, *, 
                 source_evidence=evidence, reported_total=total, paging_controls=controls)
 
 
-def fetch_page_request(rule, req_spec, client, *, site_url):
+def fetch_page_request(rule, req_spec, client, *, site_url, prefetched_responses=None):
     """Fetch and parse a single paginated page (GET or POST JSON) under the blueprint's scope."""
     method = req_spec.get("method", "GET").upper()
     url = rule.scoped(req_spec["url"])
-    if rule.type == "ats_api" and req_spec.get("provider"):
-        return _parse_ats_page(
-            rule,
-            req_spec["provider"],
-            req_spec["board"],
-            req_spec.get("board_extra") or {},
-            url,
-            site_url,
-            client,
-            offset=int(req_spec.get("offset") or 0),
-        )
-    if method == "POST":
-        response = client.post(url, json=req_spec.get("body") or {}, headers={"Accept": "application/json"})
-    else:
-        response = client.get(url)
-    return _parse_non_ats_response(rule, response, site_url, client)
+    with _scoped_client(client, rule):
+        if rule.type == "ats_api" and req_spec.get("provider"):
+            return _parse_ats_page(
+                rule,
+                req_spec["provider"],
+                req_spec["board"],
+                req_spec.get("board_extra") or {},
+                url,
+                site_url,
+                client,
+                offset=int(req_spec.get("offset") or 0),
+                prefetched_responses=prefetched_responses,
+            )
+        if method == "POST":
+            response = client.post(url, json=req_spec.get("body") or {}, headers={"Accept": "application/json"})
+        elif prefetched_responses is not None and url in prefetched_responses:
+            response = prefetched_responses[url]
+            rule.scoped(str(response.url))
+        else:
+            response = client.get(url)
+            if prefetched_responses is not None:
+                prefetched_responses[url] = response
+                prefetched_responses[str(response.url)] = response
+        return _parse_non_ats_response(rule, response, site_url, client, prefetched_responses=prefetched_responses)
 
 
-def execute(rule, website, client):
-    """Fetch once per required resource. Return evidence without reconciling inventory."""
+def validate_source_scope(rule, website):
+    """Check the configured endpoints before any network access."""
     rule.scoped(website)
     explicit_endpoint = rule.scoped(urljoin(website, rule.endpoint)) if rule.endpoint else website
     endpoint = explicit_endpoint
-    client.event_hooks["request"].append(lambda request: rule.scoped(str(request.url)))
     if rule.url_prefix:
         rule.scoped(urljoin(endpoint, rule.url_prefix))
     initial_board = None
@@ -383,21 +466,52 @@ def execute(rule, website, client):
         if initial_board:
             endpoint = _ats_endpoint(initial_board, rule, explicit_endpoint)
 
-    page = client.get(website)
-    board = None
-    if rule.type == "ats_api":
-        final_board = detect_ats_from_url(str(page.url))
-        if initial_board and final_board != initial_board:
-            raise ValueError("Board changed during redirect")
-        if not final_board:
-            raise ValueError("Unsupported ATS board")
-        board = final_board
-        endpoint = _ats_endpoint(board, rule, explicit_endpoint)
+    return explicit_endpoint, endpoint, initial_board
 
-    if board:
-        provider, slug, extra = board
-        reuse = page if (provider != "workday" and endpoint in (website, str(page.url))) else None
-        return _parse_ats_page(rule, provider, slug, extra, endpoint, str(page.url), client, page_response=reuse)
 
-    response = page if endpoint in (website, str(page.url)) else client.get(endpoint)
-    return _parse_non_ats_response(rule, response, str(page.url), client)
+def execute(rule, website, client, *, initial_response=None, prefetched_responses=None):
+    """Fetch once per required resource. Return evidence without reconciling inventory."""
+    explicit_endpoint, endpoint, initial_board = validate_source_scope(rule, website)
+    with _scoped_client(client, rule):
+        if initial_response is not None:
+            rule.scoped(str(initial_response.url))
+            page = initial_response
+        else:
+            page = client.get(website)
+        if prefetched_responses is not None:
+            prefetched_responses[website] = page
+            prefetched_responses[str(page.url)] = page
+
+        board = None
+        if rule.type == "ats_api":
+            final_board = detect_ats_from_url(str(page.url))
+            if initial_board and final_board != initial_board:
+                raise ValueError("Board changed during redirect")
+            if not final_board and not initial_board:
+                soup = BeautifulSoup(page.text, "html.parser")
+                final_board = discover_ats_in_html(soup, page.text, str(page.url))
+            if not final_board:
+                raise ValueError("Unsupported ATS board")
+            board = final_board
+            endpoint = _ats_endpoint(board, rule, explicit_endpoint)
+
+        if board:
+            provider, slug, extra = board
+            reuse = page if (provider != "workday" and endpoint in (website, str(page.url))) else None
+            return _parse_ats_page(
+                rule, provider, slug, extra, endpoint, str(page.url), client,
+                page_response=reuse, prefetched_responses=prefetched_responses,
+            )
+
+        if endpoint in (website, str(page.url)):
+            response = page
+        elif prefetched_responses is not None and endpoint in prefetched_responses:
+            response = prefetched_responses[endpoint]
+            rule.scoped(str(response.url))
+        else:
+            response = client.get(endpoint)
+            if prefetched_responses is not None:
+                prefetched_responses[endpoint] = response
+                prefetched_responses[str(response.url)] = response
+        return _parse_non_ats_response(rule, response, str(page.url), client,
+                                       prefetched_responses=prefetched_responses, board_page=page)

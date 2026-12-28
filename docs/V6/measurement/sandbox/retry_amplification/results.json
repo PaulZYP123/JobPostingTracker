@@ -1,0 +1,29 @@
+[
+  {
+    "transient_pct": 0,
+    "permanent_pct": 0,
+    "tasks": 10000,
+    "attempts": 10000,
+    "amplification": 1.0,
+    "completed": 10000,
+    "dead_letters": 0
+  },
+  {
+    "transient_pct": 20,
+    "permanent_pct": 0,
+    "tasks": 10000,
+    "attempts": 12000,
+    "amplification": 1.2,
+    "completed": 10000,
+    "dead_letters": 0
+  },
+  {
+    "transient_pct": 20,
+    "permanent_pct": 5,
+    "tasks": 10000,
+    "attempts": 13000,
+    "amplification": 1.3,
+    "completed": 9500,
+    "dead_letters": 500
+  }
+]

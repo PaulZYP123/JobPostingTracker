@@ -303,6 +303,7 @@ def test_subscription_changes_via_crud_api_affect_subsequent_digests(test_env) -
 
     provider = MemoryEmailProvider()
     notifier = NotificationService(
+        legacy_matching=True,
         job_repo=job_repo,
         user_repo=user_repo,
         sub_repo=sub_repo,

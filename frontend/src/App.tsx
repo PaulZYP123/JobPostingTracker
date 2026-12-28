@@ -28,6 +28,7 @@ export default function App() {
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [collapsed, collapse] = useState(false);
+  const [alerts, setAlerts] = useState<boolean>();
   const [login, setLogin] = useState(false),
     [adding, add] = useState(false),
     [resume, setResume] = useState<Task>(),
@@ -208,7 +209,13 @@ export default function App() {
                 if (!e.currentTarget.contains(e.relatedTarget)) menu(false);
               }}
             >
-              <button aria-expanded={profile} onClick={() => menu(!profile)}>
+              <button aria-expanded={profile} onClick={() => {
+                menu(!profile);
+                if (!profile && api.alerts) {
+                  setAlerts(undefined);
+                  void perform("alerts", async () => setAlerts(await api.alerts!()));
+                }
+              }}>
                 <i>
                   {user.name
                     .split(" ")
@@ -221,6 +228,19 @@ export default function App() {
               {profile && (
                 <aside>
                   {user.email}
+                  {api.alerts && (
+                    <button
+                      disabled={!!busy || alerts === undefined}
+                      onClick={() => perform("alerts", async () => {
+                        const enabled = await api.alerts!(!alerts);
+                        setAlerts(enabled);
+                        setNotice(enabled ? "Email alerts enabled" : "Email alerts disabled");
+                      })}
+                    >
+                      <Bell />
+                      {alerts === undefined ? "Email alerts" : alerts ? "Turn off email alerts" : "Turn on email alerts"}
+                    </button>
+                  )}
                   <button
                     disabled={!!busy}
                     onClick={() =>

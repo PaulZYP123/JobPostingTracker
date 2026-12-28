@@ -1,0 +1,10 @@
+# Task 9 staging checks
+
+Step 5 is pending. Use isolated staging databases, a private Redis namespace, a test Google account and the staging queue. Record image digests, revision IDs, redacted operation IDs, stream counts and timestamps. Never log cookies or signed links.
+
+1. Apply the release procedure in `services/crud-api/cloudrun/README.md`. Verify Cloud SQL remains connected, maximum instances and SQL connection counts stay within budget, the consumer stays running through idle time and Django and discovery scale to zero. Load the dashboard from cold and verify private Redis traffic and authenticated session restoration across revisions.
+2. Call each worker without credentials and with the other worker's identity. Expect 401 or 403 and no database change. Through the gateway, check an anonymous discovery POST, a missing CSRF token and another user's profile PATCH. Verify rejection before Redis XADD. Verify the catalog remains public.
+3. Sign in and load the catalog and subscriptions concurrently. Trace requests and server-derived actors on the request stream and correlate reversed replies on the response stream. Pause the staging consumer, check 504 before the gateway deadline, then resume and retry the same idempotency key. Verify one write.
+4. Submit Mozilla with https://job-boards.greenhouse.io/mozilla and Python by name. Poll each operation across a restart. Check Agent B verification, correction after a bad URL, ownership rejection with a second account, confirmation and existing company reuse.
+5. Pause the recovery schedule and deny queue submission to the staging consumer. Submit discovery, verify a committed unsent operation and stop the consumer. Restore access, run two sweeps concurrently and confirm one named task and one final review. Repeat with a lost enqueue acknowledgment. Replay the worker request and verify the review is unchanged.
+6. Restore the staging consumer and schedule, roll back the staging revision and gateway config, and verify sessions and pending work survive. Remove test accounts and jobs.

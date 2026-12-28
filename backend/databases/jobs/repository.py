@@ -15,6 +15,7 @@ from typing import Any, Iterator, Optional, Sequence
 
 from databases.db import (
     DatabaseConfig,
+    db_connection,
     execute_schema_file,
     open_db_connection,
 )
@@ -181,7 +182,8 @@ class JobRepository:
             default_database="jobalerts_jobs",
         )
         self._local = threading.local()
-        self._init_schema()
+        if os.getenv("SCHEMA_MANAGED") != "1" and os.getenv("CRUD_SCHEMA_MANAGED") != "1":
+            self._init_schema()
 
     def _open_connection(self) -> Any:
         return open_db_connection(self.config)
@@ -213,15 +215,8 @@ class JobRepository:
             yield existing
             return
 
-        conn = self._open_connection()
-        try:
+        with db_connection(self.config) as conn:
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
 
     def _init_schema(self) -> None:
         schema_file = POSTGRES_SCHEMA_PATH if self.config.is_postgres else SCHEMA_PATH

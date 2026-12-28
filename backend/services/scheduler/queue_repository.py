@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,9 @@ from databases.jobs.repository import (
 
 SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 POSTGRES_SCHEMA_PATH = Path(__file__).with_name("schema.postgres.sql")
-QueueName = Literal["crawl", "notification"]
+POSTGRES_V6_SCHEMA_PATH = Path(__file__).with_name("v6.postgres.sql")
+QueueName = Literal["crawl", "crawl_browser", "notification"]
+TriggerType = Literal["crawl", "digest", "recovery"]
 
 
 def _resolve_unix(now: Optional[int | datetime] = None) -> int:
@@ -37,7 +40,8 @@ class QueueRepository:
             postgres_database_env_var="POSTGRES_QUEUES_DATABASE",
             default_database="jobalerts_queues",
         )
-        self._init_schema()
+        if os.getenv("SCHEMA_MANAGED") != "1" and os.getenv("CRUD_SCHEMA_MANAGED") != "1":
+            self._init_schema()
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
@@ -49,7 +53,9 @@ class QueueRepository:
         with self._connect() as conn:
             with conn.cursor() as cur:
                 execute_schema_file(cur, schema_file)
-                if not self.config.is_postgres:
+                if self.config.is_postgres:
+                    execute_schema_file(cur, POSTGRES_V6_SCHEMA_PATH)
+                else:
                     for tbl in ("crawl_tasks", "notification_tasks"):
                         migrate_timestamp_columns(
                             cur,
@@ -86,11 +92,175 @@ class QueueRepository:
                 )
                 return cur.fetchone() is not None
 
+    def get_trigger(self, trigger_key: str) -> Optional[dict[str, Any]]:
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT * FROM schedule_triggers WHERE trigger_key = %s",
+                    (trigger_key,),
+                )
+                row = cur.fetchone()
+        return dict(row) if row else None
+
+    def begin_trigger_slot(
+        self,
+        *,
+        trigger_key: str,
+        trigger_type: TriggerType,
+        schedule_date: str,
+        timezone_name: str,
+        scheduled_for_unix: Optional[int] = None,
+        now: Optional[int | datetime] = None,
+    ) -> tuple[bool, dict[str, Any]]:
+        """Persist a scheduled slot BEFORE dispatching tasks so retries can resume missing work."""
+        ts = _resolve_unix(now)
+        sched_ts = scheduled_for_unix if scheduled_for_unix is not None else ts
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if self.config.is_postgres:
+                    cur.execute(
+                        """
+                        INSERT INTO schedule_triggers (
+                            trigger_key, trigger_type, schedule_date, timezone,
+                            enqueued_count, triggered_at, status, scheduled_for_unix,
+                            last_cursor, total_considered, completed_at, updated_at
+                        ) VALUES (%s, %s, %s, %s, 0, %s, 'in_progress', %s, NULL, 0, NULL, %s)
+                        ON CONFLICT (trigger_key) DO NOTHING
+                        """,
+                        (trigger_key, trigger_type, schedule_date, timezone_name, ts, sched_ts, ts),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        INSERT IGNORE INTO schedule_triggers (
+                            trigger_key, trigger_type, schedule_date, timezone,
+                            enqueued_count, triggered_at
+                        ) VALUES (%s, %s, %s, %s, 0, %s)
+                        """,
+                        (trigger_key, trigger_type, schedule_date, timezone_name, ts),
+                    )
+                created = cur.rowcount > 0
+                cur.execute("SELECT * FROM schedule_triggers WHERE trigger_key = %s", (trigger_key,))
+                row = dict(cur.fetchone())
+        if not self.config.is_postgres and "status" not in row:
+            row["status"] = "in_progress" if created else "completed"
+            row.setdefault("last_cursor", None)
+            row.setdefault("total_considered", 0)
+        return created, row
+
+    def update_trigger_progress(
+        self,
+        trigger_key: str,
+        *,
+        last_cursor: Optional[str],
+        enqueued_delta: int,
+        total_considered: int,
+        now: Optional[int | datetime] = None,
+    ) -> None:
+        """Persist paged dispatch progress after each completed page."""
+        ts = _resolve_unix(now)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if self.config.is_postgres:
+                    cur.execute(
+                        """
+                        UPDATE schedule_triggers
+                        SET last_cursor = %s,
+                            enqueued_count = enqueued_count + %s,
+                            total_considered = GREATEST(total_considered, %s),
+                            updated_at = %s
+                        WHERE trigger_key = %s AND status <> 'completed'
+                        """,
+                        (last_cursor, max(0, int(enqueued_delta)), int(total_considered), ts, trigger_key),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE schedule_triggers
+                        SET enqueued_count = enqueued_count + %s
+                        WHERE trigger_key = %s
+                        """,
+                        (max(0, int(enqueued_delta)), trigger_key),
+                    )
+
+    def complete_trigger_slot(
+        self,
+        trigger_key: str,
+        *,
+        total_considered: int,
+        enqueued_delta: int = 0,
+        last_cursor: Optional[str] = None,
+        now: Optional[int | datetime] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Mark a persisted dispatch slot completed after all pages are durable."""
+        ts = _resolve_unix(now)
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if self.config.is_postgres:
+                    cur.execute(
+                        """
+                        UPDATE schedule_triggers
+                        SET status = 'completed',
+                            enqueued_count = enqueued_count + %s,
+                            total_considered = GREATEST(total_considered, %s),
+                            last_cursor = COALESCE(%s, last_cursor),
+                            completed_at = COALESCE(completed_at, %s),
+                            updated_at = %s
+                        WHERE trigger_key = %s
+                        """,
+                        (
+                            max(0, int(enqueued_delta)),
+                            int(total_considered),
+                            last_cursor,
+                            ts,
+                            ts,
+                            trigger_key,
+                        ),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE schedule_triggers
+                        SET enqueued_count = enqueued_count + %s
+                        WHERE trigger_key = %s
+                        """,
+                        (max(0, int(enqueued_delta)), trigger_key),
+                    )
+                cur.execute("SELECT * FROM schedule_triggers WHERE trigger_key = %s", (trigger_key,))
+                row = cur.fetchone()
+        return dict(row) if row else None
+
+    def list_incomplete_triggers(
+        self,
+        *,
+        older_than_seconds: int = 300,
+        now: Optional[int | datetime] = None,
+        limit: int = 20,
+    ) -> list[dict[str, Any]]:
+        """List in-progress crawl/digest slots older than cutoff for pending-work recovery."""
+        if not self.config.is_postgres:
+            return []
+        cutoff = _resolve_unix(now) - max(0, int(older_than_seconds))
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT * FROM schedule_triggers
+                    WHERE status = 'in_progress'
+                      AND trigger_type IN ('crawl', 'digest')
+                      AND COALESCE(updated_at, triggered_at) <= %s
+                    ORDER BY triggered_at ASC
+                    LIMIT %s
+                    """,
+                    (cutoff, limit),
+                )
+                return [dict(r) for r in cur.fetchall()]
+
     def record_trigger(
         self,
         *,
         trigger_key: str,
-        trigger_type: Literal["crawl", "digest"],
+        trigger_type: TriggerType,
         schedule_date: str,
         timezone_name: str,
         enqueued_count: int,
@@ -518,7 +688,7 @@ class QueueRepository:
 
     @staticmethod
     def _table(queue: QueueName) -> str:
-        if queue == "crawl":
+        if queue in ("crawl", "crawl_browser"):
             return "crawl_tasks"
         if queue == "notification":
             return "notification_tasks"

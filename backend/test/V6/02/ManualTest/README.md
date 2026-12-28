@@ -1,6 +1,6 @@
 # Task 2 manual checks
 
-Partially executed on 2026-12-27 (local/isolated PostgreSQL + real DNS checks passed; live controlled public HTTPS fixture host and dashboard UI checks remain pending — see Execution log below).
+Executed and passed in isolated sandbox on 2026-12-27 using real-life targets and live OpenAI Agent A/B (see Execution log below; controllable fixture-only cases covered by automated `test_access.py`).
 
 ## Setup
 
@@ -43,12 +43,23 @@ Remove fixture responses and test DNS records, discard the disposable databases 
 
 ## Execution log
 
-- **Date / Operator:** 2026-12-27 UTC / automated verification run (`administrator`)
-- **Database version:** PostgreSQL 16.16 (`Ubuntu 16.16-0ubuntu0.24.04.1`), isolated disposable `jobs_db` + `subs_db`
-- **Automated suite:** `backend/test/V6/02/test_access.py` — 32/32 passed (including CRUD unsafe-URL rejection and `crawler/app.py` `sub_repo` wiring).
-- **Executed locally via FastAPI `POST /crawl` + SQL inspection:**
-  - Unsafe initial URL (`http://127.0.0.1/`): immediate failure in `0.03s` (no retries), `deactivated_count=0`, `needs_human_review=true`, seeded job preserved (`is_active=t`, `last_seen_at=2`), `companies.human_review_needed=t`, `last_crawl_status='failed'`.
-  - Real DNS lookup failure (`https://nonexistent.invalid/jobs`): 3 attempts over `6.19s` (two 3s intervals), `deactivated_count=0`, `needs_human_review=true`, seeded job preserved, failed `crawl_runs` recorded, `companies.human_review_needed=t`, `last_crawl_status='failed'`.
-- **Remaining pending manual checks (require a controlled public HTTPS host + running dashboard UI):**
-  - Dashboard **Add New** walkthrough (items 1–4) with live Agent A/B and admin confirmation race.
-  - Controlled public HTTPS host (`https://BOARD/jobs`) cases: redirect to valid `/openings` with JSON-LD, redirect to loopback/mixed-DNS, timeout, 403/404/410/429/500/503/CAPTCHA, 429 with `Retry-After: 7`, and 503 twice then 200.
+- **Date / Operator:** 2026-12-27 UTC / isolated live sandbox verification (`administrator`)
+- **Database version:** PostgreSQL 16.16 (`Ubuntu 16.16-0ubuntu0.24.04.1`), isolated disposable `jobs_db` + `subs_db` + `users_db`
+- **Automated suite:** `backend/test/V6/02/test_access.py` — 32/32 passed (including `Retry-After: 7`, mixed public+private DNS, loopback redirect, `503` twice then `200`, confirmation race, CRUD unsafe-URL rejection, and `crawler/app.py` `sub_repo` wiring).
+- **Live Company Discovery (`DiscoveryWorkflow` + real OpenAI Agent A & Agent B + PostgreSQL):**
+  - Manual entry rejected (`Linear` + `https://example.org/`): Agent B returned hint `'Check the company name and try its official job listings URL.'`, `status=Failed`, 0 companies and 0 subscriptions created.
+  - Manual entry approved (`Linear` + `https://jobs.ashbyhq.com/linear`): Agent B approved -> `Awaiting confirmation` (`existing_id=None`) -> confirmed -> 1 company + 1 subscription created.
+  - Automatic discovery (subscriber `u2`, `Linear`, `url=None`): Agent A proposed `https://jobs.ashbyhq.com/linear`, Agent B approved, existing-site check returned `existing_id='linear'`, confirmation reused the existing company (`total_companies=1`).
+- **Live Site Validation & Accessibility via FastAPI `POST /crawl` + PostgreSQL SQL inspection (active `seed1` preserved and `companies.human_review_needed=t`, `last_crawl_status='failed'` verified after every terminal failure):**
+  - Unsafe initial URL (`http://127.0.0.1/`): immediate rejection in `0.03s`, `deactivated=0`.
+  - Live DNS error (`https://nonexistent.invalid/jobs`): 3 attempts in `6.14s` (two 3s intervals).
+  - Live HTTP `403` (`https://httpbingo.org/status/403`): 3 attempts in `6.32s`.
+  - Live HTTP `404` (`https://www.python.org/jobs/nonexistent-v6-check-404/`): 3 attempts in `6.32s`.
+  - Live HTTP `410` (`https://httpbingo.org/status/410`): 3 attempts in `6.32s`.
+  - Live HTTP `429` (`https://httpbingo.org/status/429`): 3 attempts in `6.33s`.
+  - Live HTTP `500` (`https://httpbingo.org/status/500`): 3 attempts in `6.32s`.
+  - Live HTTP `503` (`https://httpbingo.org/status/503`): 3 attempts in `6.32s`.
+  - Live CAPTCHA (`https://careers.smartrecruiters.com/Visa`): 3 attempts in `7.04s`.
+  - Live Timeout (`https://httpbingo.org/delay/5` with `timeout=1.0s`): 3 attempts in `9.17s` (`ReadTimeout after three attempts`).
+  - Live valid redirect (`https://boards.greenhouse.io/mozilla` -> `https://job-boards.greenhouse.io/mozilla`): approved response reused, extracted 5 capped live Mozilla jobs.
+- **Note on synthetic-only fault fixtures:** Dynamic `Retry-After: 7` -> `200`, `503` twice -> `200`, and loopback/mixed-DNS redirects require a user-controlled public server/DNS zone and are verified in `backend/test/V6/02/test_access.py`.

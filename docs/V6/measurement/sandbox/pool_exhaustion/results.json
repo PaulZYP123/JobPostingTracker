@@ -1,0 +1,30 @@
+[
+  {
+    "held": 0,
+    "attempts": 8,
+    "timeouts": 0,
+    "exhaustion_rate": 0.0,
+    "seconds": 0.065
+  },
+  {
+    "held": 3,
+    "attempts": 8,
+    "timeouts": 0,
+    "exhaustion_rate": 0.0,
+    "seconds": 0.215
+  },
+  {
+    "held": 4,
+    "attempts": 8,
+    "timeouts": 8,
+    "exhaustion_rate": 1.0,
+    "seconds": 5.001
+  },
+  {
+    "held": 0,
+    "attempts": 8,
+    "timeouts": 0,
+    "exhaustion_rate": 0.0,
+    "seconds": 0.056
+  }
+]

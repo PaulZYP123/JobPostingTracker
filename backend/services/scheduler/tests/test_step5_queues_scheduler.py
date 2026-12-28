@@ -17,7 +17,7 @@ from databases.jobs.repository import JobRepository, MySQLConfig
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 from services.crawler.extractors import CareerSiteFetcher, DiscoveryResult, RawJobCandidate
-from services.crawler.service import CrawlerService
+from services.crawler.tests.legacy_service import LegacyCrawlerService
 from services.crawler.utils import compute_content_hash
 from services.notification.providers import (
     EmailDeliveryError,
@@ -95,14 +95,14 @@ class MockEmailProvider:
         return SendResult(provider_name=self.name, provider_message_id=f"mock-{len(self.sent)}")
 
 
-def _gh_candidate(company_slug: str, job_id: int, title: str) -> RawJobCandidate:
+def _gh_candidate(company_slug: str, job_id: int, title: str, published="2026-12-01T00:00:00Z") -> RawJobCandidate:
     payload = {
         "id": job_id,
         "title": title,
         "absolute_url": f"https://boards.greenhouse.io/{company_slug}/jobs/{job_id}",
         "location": {"name": "Remote"},
         "departments": [{"name": "Engineering"}],
-        "first_published": "2026-12-01T00:00:00Z",
+        "first_published": published,
         "updated_at": "2026-12-01T00:00:00Z",
         "content": f"<p>{title}</p>",
     }
@@ -302,7 +302,7 @@ def test_cloud_tasks_bounded_retries_auth_and_dead_letter_requeue(env_repos) -> 
         scheduler_config=SchedulerConfig(max_attempts=3),
         cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token=TEST_TOKEN),
         dispatcher=dispatcher,
-        crawler_service=CrawlerService(repository=job_repo, fetcher=fetcher),
+        crawler_service=LegacyCrawlerService(repository=job_repo, fetcher=fetcher),
         email_provider=MockEmailProvider(),
         start_background_loops=False,
     )
@@ -339,7 +339,12 @@ def test_cloud_tasks_bounded_retries_auth_and_dead_letter_requeue(env_repos) -> 
     assert len(job_repo.list_jobs(company_id="flakyco")) == 1
 
 
-def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) -> None:
+def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos, monkeypatch) -> None:
+    from unittest.mock import Mock
+    import time
+    clock = Mock(wraps=time)
+    clock.time.return_value = datetime.fromisoformat("2026-12-07T10:00:00+00:00").timestamp()
+    monkeypatch.setattr("services.notification.service.time", clock)
     job_repo, user_repo, sub_repo, queue_repo = env_repos
     user_repo.upsert_user(user_id="usr_allan", email="allan@example.com")
     sub_repo.upsert_company(
@@ -363,7 +368,7 @@ def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) ->
             "https://boards.greenhouse.io/slowco": [
                 DiscoveryResult(
                     strategy_used="structured_api:greenhouse",
-                    candidates=[_gh_candidate("slowco", 602, "Slow Late-Crawled Role")],
+                    candidates=[_gh_candidate("slowco", 602, "Slow Late-Crawled Role", "2026-12-07T12:00:00Z")],
                     is_complete=True,
                 )
             ],
@@ -378,7 +383,7 @@ def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) ->
         queue_config=queue_repo.config,
         cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token=TEST_TOKEN),
         dispatcher=dispatcher,
-        crawler_service=CrawlerService(repository=job_repo, fetcher=fetcher),
+        crawler_service=LegacyCrawlerService(repository=job_repo, fetcher=fetcher),
         email_provider=provider,
         start_background_loops=False,
     )
@@ -412,6 +417,7 @@ def test_slow_crawl_and_duplicate_delivery_safety_over_cloud_tasks(env_repos) ->
     assert dup_delivery.json()["delivery_status"] == "skipped_already_sent"
     assert len(provider.sent) == 1
 
+    clock.time.return_value += 86400
     # 4. Slow crawl finishes later -> next digest automatically delivers slowco without duplicating fastco!
     assert _dispatch_next_cloud_task(client, dispatcher, "crawl").status_code == 200
     client.post("/schedule/trigger-digest", json={"digest_key": "2026-12-08"})
@@ -462,7 +468,7 @@ def test_cloud_tasks_auth_rejection_forced_crawl_retry_and_duplicate_skip(env_re
         scheduler_config=SchedulerConfig(max_attempts=4),
         cloud_tasks_config=ct_cfg,
         dispatcher=dispatcher,
-        crawler_service=CrawlerService(repository=job_repo, fetcher=CountingRetryFetcher()),
+        crawler_service=LegacyCrawlerService(repository=job_repo, fetcher=CountingRetryFetcher()),
         email_provider=MockEmailProvider(),
         start_background_loops=False,
     )
@@ -550,7 +556,7 @@ def test_scheduled_crawl_reads_active_career_sites_without_subscriptions(env_rep
             queue_config=queue_repo.config,
             cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token=TEST_TOKEN),
             dispatcher=dispatcher,
-            crawler_service=CrawlerService(job_repo, CareerSiteFetcher(http)),
+            crawler_service=LegacyCrawlerService(job_repo, CareerSiteFetcher(http)),
             email_provider=MockEmailProvider(),
             start_background_loops=False,
         )

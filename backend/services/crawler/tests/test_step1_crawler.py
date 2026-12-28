@@ -23,7 +23,7 @@ from services.crawler.extractors import (
     RawJobCandidate,
 )
 from services.crawler.models import CrawlRequest, RetryExtractionsRequest
-from services.crawler.service import CrawlerService
+from services.crawler.tests.legacy_service import LegacyCrawlerService
 from services.crawler.utils import compute_content_hash
 
 
@@ -119,7 +119,7 @@ def test_repeated_crawl_dedupes_updates_changed_and_skips_unchanged(repo: JobRep
             DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1, c2_v2], is_complete=True),
         ]
     )
-    service = CrawlerService(repository=repo, fetcher=fetcher, deterministic_extractor=extractor)
+    service = LegacyCrawlerService(repository=repo, fetcher=fetcher, deterministic_extractor=extractor)
 
     req = CrawlRequest(
         company_name=["Acme Corp"],
@@ -180,7 +180,7 @@ def test_failed_and_partial_crawls_do_not_deactivate_jobs(repo: JobRepository) -
             DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1], is_complete=True),
         ]
     )
-    service = CrawlerService(repository=repo, fetcher=fetcher)
+    service = LegacyCrawlerService(repository=repo, fetcher=fetcher)
     req = CrawlRequest(company_name="Beta Inc", website="https://boards.greenhouse.io/beta")
 
     r1 = service.crawl_company(req)
@@ -213,7 +213,7 @@ def test_failed_extraction_retries_from_preserved_snapshot_without_redownload(
         [DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1], is_complete=True)]
     )
     extractor = FlakyExtractor(fail_once=True)
-    service = CrawlerService(repository=repo, fetcher=fetcher, deterministic_extractor=extractor)
+    service = LegacyCrawlerService(repository=repo, fetcher=fetcher, deterministic_extractor=extractor)
 
     req = CrawlRequest(company_name="Gamma LLC", website="https://boards.greenhouse.io/gamma")
     r1 = service.crawl_company(req)
@@ -263,7 +263,7 @@ def test_scheduled_url_reconciliation_and_reactivation(repo: JobRepository) -> N
     strategy = "structured_api:greenhouse"
     current = DiscoveryResult(strategy, [relisted, new, new])
     extractor = FlakyExtractor(fail_once=False)
-    service = CrawlerService(repo, FakeFetcher([
+    service = LegacyCrawlerService(repo, FakeFetcher([
         DiscoveryResult(strategy, [known, removed]),
         current, current,
         DiscoveryResult(strategy, [known, new, removed]),
@@ -303,7 +303,7 @@ def test_scheduled_workday_persists_partial_results_and_protects_missing(repo: J
 
     req = CrawlRequest(company_id="board", company_name="Board", website="https://board.wd5.myworkdayjobs.com/External")
     with httpx.Client(transport=httpx.MockTransport(handle)) as client:
-        service = CrawlerService(repo, CareerSiteFetcher(client))
+        service = LegacyCrawlerService(repo, CareerSiteFetcher(client))
         assert service.crawl_company(req, scheduled=True).created_count == 1
         assert service.crawl_company(req, scheduled=True).status == "failed"
         partial = service.crawl_company(req, scheduled=True)

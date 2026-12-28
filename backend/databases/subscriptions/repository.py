@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import uuid
 from contextlib import contextmanager
 from datetime import datetime
@@ -67,7 +68,8 @@ class SubscriptionRepository:
             postgres_database_env_var="POSTGRES_SUBSCRIPTIONS_DATABASE",
             default_database="jobalerts_subscriptions",
         )
-        self._init_schema()
+        if os.getenv("CRUD_SCHEMA_MANAGED") != "1" and os.getenv("SCHEMA_MANAGED") != "1":
+            self._init_schema()
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
@@ -108,6 +110,8 @@ class SubscriptionRepository:
         """Delete all rows (intended for isolated test databases)."""
         with self._connect() as conn:
             with conn.cursor() as cur:
+                if self.config.is_postgres:
+                    cur.execute("DELETE FROM stream_write_receipts")
                 cur.execute("DELETE FROM subscriptions")
                 cur.execute("DELETE FROM companies")
 
@@ -309,6 +313,74 @@ class SubscriptionRepository:
                        last_crawled_at=%s, updated_at=%s WHERE id=%s""",
                     (crawl_status, now, now, company_id.strip().lower()),
                 )
+
+    def record_crawl_metadata(
+        self,
+        company_id: str,
+        *,
+        outcome: str,
+        observed_job_count: Optional[int] = None,
+        crawled_at: Optional[int] = None,
+        run_id: Optional[str] = None,
+    ) -> None:
+        """Update career-site crawl metadata according to the V6 Verification outcome.
+
+        Only ``COMPLETE`` updates ``last_successful_job_count``; ``PARTIAL``, ``CONFIRMED_EMPTY``,
+        and ``INVALID`` preserve the previous baseline.
+        """
+        ts = crawled_at if crawled_at is not None else utc_now_unix()
+        clean_id = company_id.strip().lower()
+        with self._connect() as conn:
+            with conn.cursor() as cur:
+                if run_id is not None:
+                    # Commit the receipt and site changes together. A lost acknowledgement
+                    # must not clear a human-review flag set after the original delivery.
+                    cur.execute("SELECT last_metadata_run_id FROM companies WHERE id=%s FOR UPDATE", (clean_id,))
+                    site = cur.fetchone()
+                    if not site:
+                        raise LookupError(f"Unknown career site {clean_id}")
+                    if site["last_metadata_run_id"] == run_id:
+                        return
+                    cur.execute("UPDATE companies SET last_metadata_run_id=%s WHERE id=%s", (run_id, clean_id))
+                if outcome == "COMPLETE":
+                    cur.execute(
+                        """UPDATE companies
+                           SET last_crawled_at = %s,
+                               last_successful_job_count = %s,
+                               last_crawl_status = 'completed',
+                               human_review_needed = FALSE,
+                               updated_at = %s
+                           WHERE id = %s""",
+                        (ts, observed_job_count, ts, clean_id),
+                    )
+                elif outcome == "PARTIAL":
+                    cur.execute(
+                        """UPDATE companies
+                           SET last_crawled_at = %s,
+                               last_crawl_status = 'partial',
+                               updated_at = %s
+                           WHERE id = %s""",
+                        (ts, ts, clean_id),
+                    )
+                elif outcome == "CONFIRMED_EMPTY":
+                    cur.execute(
+                        """UPDATE companies
+                           SET last_crawled_at = %s,
+                               last_crawl_status = 'confirmed_empty',
+                               human_review_needed = FALSE,
+                               updated_at = %s
+                           WHERE id = %s""",
+                        (ts, ts, clean_id),
+                    )
+                else:
+                    cur.execute(
+                        """UPDATE companies
+                           SET last_crawled_at = %s,
+                               last_crawl_status = 'invalid',
+                               updated_at = %s
+                           WHERE id = %s""",
+                        (ts, ts, clean_id),
+                    )
 
     def update_company(
         self,

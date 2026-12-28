@@ -42,6 +42,7 @@ class SendResult:
     provider_message_id: str
     deduplicated: bool = False
     preview_path: Optional[str] = None
+    accepted_at: Optional[int] = None
 
 
 class EmailProvider(Protocol):
@@ -73,6 +74,7 @@ class ConsoleFileEmailProvider:
                 provider_message_id=provider_msg_id,
                 deduplicated=True,
                 preview_path=str(out_path),
+                accepted_at=int(out_path.stat().st_mtime),
             )
 
         eml = _build_mime_message(
@@ -82,19 +84,20 @@ class ConsoleFileEmailProvider:
         out_path.write_text(eml.as_string(), encoding="utf-8")
         self._seen_keys[message.digest_id] = provider_msg_id
 
-        print(
-            f"=== EMAIL SENT [{self.name}] | digest_id={message.digest_id} | "
-            f"to={message.to_email} | subject={message.subject!r} | file={out_path} ===",
-            flush=True,
-        )
-        for line in message.text_body.splitlines():
-            print(f"  {line}", flush=True)
+        if not os.getenv("K_SERVICE"):
+            print(
+                f"=== EMAIL SENT [{self.name}] | digest_id={message.digest_id} | "
+                f"to={message.to_email} | subject={message.subject!r} | file={out_path} ===",
+                flush=True,
+            )
+        # Signed unsubscribe links belong only in the recipient's message.
 
         return SendResult(
             provider_name=self.name,
             provider_message_id=provider_msg_id,
             deduplicated=False,
             preview_path=str(out_path),
+            accepted_at=int(out_path.stat().st_mtime),
         )
 
 
@@ -171,6 +174,7 @@ class SMTPEmailProvider:
     def send(self, message: OutboundEmail) -> SendResult:
         mime = _build_mime_message(message, from_email=self.from_email)
         msg_id = mime["Message-ID"]
+        transmitting = False
         try:
             with smtplib.SMTP(self.host, self.port, timeout=self.timeout_seconds) as server:
                 server.ehlo()
@@ -179,10 +183,13 @@ class SMTPEmailProvider:
                     server.ehlo()
                 if self.username and self.password:
                     server.login(self.username, self.password)
+                transmitting = True
                 server.send_message(mime)
         except TimeoutError as exc:
             raise UncertainDeliveryError(f"SMTP timeout during send: {exc}") from exc
         except Exception as exc:
+            if transmitting:
+                raise UncertainDeliveryError(f"SMTP acceptance unconfirmed: {exc}") from exc
             raise EmailDeliveryError(f"SMTP delivery failed: {exc}") from exc
 
         return SendResult(

@@ -540,7 +540,8 @@ def test_interrupt_before_enqueue_recovers_via_pending_work(env):
     assert env["workflow"].list_unsent_work() == []
 
 
-def test_scheduler_crawl_endpoint_drains_continuations_and_deduplicates_replay(env, monkeypatch):
+@pytest.mark.parametrize("discover", [False, True])
+def test_scheduler_crawl_endpoint_drains_continuations_and_deduplicates_replay(env, monkeypatch, discover):
     monkeypatch.setattr(DatabaseConfig, "from_env", Mock(return_value=env["config"]))
     monkeypatch.setattr("google.cloud.tasks_v2.CloudTasksClient", Mock())
     monkeypatch.setenv("PYTHON_DOTENV_DISABLED", "1")
@@ -564,8 +565,12 @@ def test_scheduler_crawl_endpoint_drains_continuations_and_deduplicates_replay(e
         cloud_tasks_config=CloudTasksConfig(project_id="test", auth_token="tok"),
         dispatcher=dispatcher, crawler_service=crawler, email_provider=Mock(),
     )
-    initial = dict(company_id="co", company_name=["Example"], website=SITE, task_key="crawl:co:slot1")
-    app.state.queue_repo.enqueue_crawl_task(company_id="co", schedule_date="slot1", payload=initial)
+    slot = f"slot-{int(discover)}"
+    initial = dict(company_id="co", company_name=["Example"], website=SITE, task_key=f"crawl:co:{slot}")
+    initial.update(run_id="scheduled-1", discover_blueprint=discover, reconcile=False)
+    crawler.auto_reconcile = True
+    crawler.auto_discover_blueprints = not discover
+    app.state.queue_repo.enqueue_crawl_task(company_id="co", schedule_date=slot, payload=initial)
     headers = {"X-CloudTasks-Token": "tok"}
 
     with TestClient(app) as client:
@@ -575,10 +580,13 @@ def test_scheduler_crawl_endpoint_drains_continuations_and_deduplicates_replay(e
 
         # Drain continuations from the queue
         cont1 = dispatcher.pop_next("crawl")["payload"]
+        assert run_id == cont1["run_id"] == "scheduled-1"
+        assert cont1["discover_blueprint"] is discover and not cont1["reconcile"]
         r1 = client.post("/tasks/crawl", json=cont1, headers=headers)
         assert r1.status_code == 200 and r1.json()["continuation_queued"] is True
 
         cont2 = dispatcher.pop_next("crawl")["payload"]
+        assert cont2["discover_blueprint"] is discover
         r2 = client.post("/tasks/crawl", json=cont2, headers=headers)
         assert r2.status_code == 200 and r2.json()["continuation_queued"] is False
         assert r2.json()["crawl_run_id"] == run_id
@@ -604,3 +612,197 @@ def test_max_pages_limit_and_relative_next_link_directory_resolution(env):
     assert res.stop_reason == "max_pages_reached" and res.pages_fetched == 2
     assert sorted(j["source_job_id"] for j in res.staged_jobs) == ["1", "2"]
     assert len(env["calls"]) == 2
+
+
+@pytest.mark.parametrize("case", ["cap", "total", "duplicate", "changed_url", "repair"])
+def test_continuation_evidence_survives_redis_loss(env, case, monkeypatch):
+    rule = {**API_BASE, "pagination": {"mode": "cursor", "param": "cursor"}}
+    env["workflow"].save_blueprint("co", 1, rule, active=True)
+    first = _json_page([1, 2], nxt="b", total=3 if case in ("total", "repair") else None)
+    last = _json_page([3], total=7 if case in ("total", "repair") else None)
+    if case in ("duplicate", "changed_url"):
+        row = {"key": 1, "role": "Changed", "link": "/jobs/1" if case == "duplicate" else "/other"}
+        last = httpx.Response(200, json={"rows": [row, *last.json()["rows"]]})
+    env["set_handler"](lambda req: last if req.url.query else first)
+    service = env["make_service"](batch_page_limit=1)
+    request = CrawlRequest(company_id="co", company_name="Example", website=SITE,
+                           discover_blueprint=case == "repair", max_jobs=1 if case == "cap" else None)
+    start = service.crawl_company(request)
+    env["checkpoints"].delete(start.crawl_run_id)
+    if case == "repair":
+        repair = Mock()
+        monkeypatch.setattr(service, "_discover_and_execute", repair)
+    # A restarted worker has different defaults. The durable mode must win.
+    service.auto_reconcile = True
+    result = service.crawl_company(request.model_copy(update=dict(
+        batch_number=1, blueprint_version=1, run_id=start.crawl_run_id,
+        expected_checkpoint=start.next_request)))
+    if case == "repair":
+        repair.assert_called_once()
+        assert env["workflow"].get_blueprint("co", 1)["status"] == "inactive"
+    elif case == "cap":
+        assert result.verification_outcome == "PARTIAL"
+        assert "capped_by_max_jobs" in result.verification_reasons
+        assert len(env["workflow"].get_staged_jobs(start.crawl_run_id)) == 1
+    else:
+        assert result.verification_outcome == "INVALID"
+
+
+def test_schema_failure_threshold_with_discovery_enabled(env):
+    env["workflow"].save_blueprint("co", 1, {**API_BASE, "max_pages": 0}, active=True)
+    service = env["make_service"]()
+    for count in range(1, 5):
+        result = service.crawl_company(CrawlRequest(company_id="co", company_name="Example",
+                                                   website=SITE, discover_blueprint=True))
+        assert result.status == "failed"
+        rule = env["workflow"].get_blueprint("co", 1)
+        assert rule["fail_count"] == count
+        assert rule["status"] == ("failed" if count == 4 else "active")
+    assert not env["calls"]
+
+
+def test_scheduler_recovers_unsent_work_with_original_settings(env):
+    from services.scheduler.scheduler import SchedulerService
+
+    rule = {**API_BASE, "pagination": {"mode": "cursor", "param": "cursor"}}
+    env["workflow"].save_blueprint("co", 1, rule, active=True)
+    env["set_handler"](lambda req: _json_page([1], nxt="b"))
+    broken = Mock()
+    broken.enqueue.side_effect = RuntimeError("queue unavailable")
+    res = env["make_service"](batch_page_limit=1, disp=broken).crawl_company(
+        CrawlRequest(company_id="co", company_name="Example", website=SITE, target_job=["Engineer"],
+                     run_id="durable", discover_blueprint=True, reconcile=True, max_jobs=4))
+    assert not res.continuation_queued
+    worker = env["make_service"]()
+    scheduler = SchedulerService(queue_repo=Mock(), sub_repo=env["sites"], user_repo=Mock(),
+                                 dispatcher=env["dispatcher"], crawler_service=worker)
+    scheduler.enqueue_scheduled_crawls(schedule_date="window")
+    payload = env["dispatcher"].pop_next("crawl")["payload"]
+    assert payload == broken.enqueue.call_args.kwargs["payload"]
+    assert payload["discover_blueprint"] and payload["reconcile"]
+    assert payload["run_id"] == "durable"
+    assert not env["workflow"].list_unsent_work()
+
+
+def test_scheduler_assigns_stable_window_run_id_and_flags(env):
+    from services.scheduler.scheduler import SchedulerService
+
+    def scheduled(window):
+        worker = env["make_service"]()
+        worker.auto_reconcile = worker.auto_discover_blueprints = True
+        scheduler = SchedulerService(queue_repo=Mock(), sub_repo=env["sites"], user_repo=Mock(),
+                                     dispatcher=InMemoryCloudTasksDispatcher(), crawler_service=worker)
+        scheduler.enqueue_scheduled_crawls(schedule_date=window)
+        return scheduler.dispatcher.pop_next("crawl")["payload"]
+
+    first = scheduled("window")
+    assert first["reconcile"] and first["discover_blueprint"]
+    assert first["run_id"] == scheduled("window")["run_id"]
+    assert first["run_id"] != scheduled("next")["run_id"]
+
+
+@pytest.mark.parametrize("case", ["total", "duplicate"])
+def test_conflicting_pages_in_same_batch(env, case):
+    rule = {**API_BASE, "pagination": {"mode": "cursor", "param": "cursor"}}
+    env["workflow"].save_blueprint("co", 1, rule, active=True)
+    first = _json_page([1], nxt="b", total=2)
+    last = _json_page([2], total=7)
+    if case == "duplicate":
+        last = httpx.Response(200, json={"rows": [
+            {"key": 1, "link": "/jobs/1", "role": "Changed title"}, *last.json()["rows"]
+        ], "total": 2})
+    env["set_handler"](lambda req: last if req.url.query else first)
+    result = env["make_service"]().crawl_company(
+        CrawlRequest(company_id="co", company_name="Example", website=SITE, reconcile=True))
+    assert result.verification_outcome == "INVALID"
+    assert result.deactivated_count == 0
+
+
+def test_repair_cannot_drop_total_reported_only_on_continuation(env):
+    rule = {**API_BASE, "pagination": {"mode": "cursor", "param": "cursor"}}
+    env["workflow"].save_blueprint("co", 1, rule, active=True)
+    env["set_handler"](lambda req: _json_page([3], total=1) if req.url.query
+                       else _json_page([1, 2], nxt="b"))
+    service = env["make_service"](batch_page_limit=1)
+    service.blueprint_generator = lambda ctx: {k: v for k, v in rule.items() if k != "total"}
+    request = CrawlRequest(company_id="co", company_name="Example", website=SITE,
+                           discover_blueprint=True, reconcile=True)
+    start = service.crawl_company(request)
+    result = service.crawl_company(request.model_copy(update=dict(
+        batch_number=1, blueprint_version=1, run_id=start.crawl_run_id,
+        expected_checkpoint=start.next_request)))
+    assert result.status == "failed" and result.needs_human_review
+    assert not result.reconciled
+    assert env["workflow"].get_blueprint("co", 1)["status"] == "inactive"
+
+
+def test_no_legacy_inventory_path_when_discovery_disabled(env):
+    crawler = env["make_service"]()
+    crawler.fetcher = Mock()
+    result = crawler.crawl_company(CrawlRequest(company_id="co", company_name="Example", website=SITE,
+                                                discover_blueprint=False, reconcile=True))
+    assert result.status == "failed"
+    crawler.fetcher.discover.assert_not_called()
+    assert not env["calls"]
+
+
+def test_metadata_failure_releases_lease_before_blueprint_selection(env, monkeypatch):
+    crawler = env["make_service"]()
+    request = CrawlRequest(company_id="co", company_name="Example", website=SITE, run_id="retry")
+    def broken_metadata(company_id):
+        with db_connection(env["config"]) as db:
+            assert db.execute("SELECT 1 FROM company_leases WHERE expires_at>now()").fetchone()
+        raise RuntimeError("metadata unavailable")
+    with monkeypatch.context() as m:
+        m.setattr(env["sites"], "get_company", broken_metadata)
+        select = Mock()
+        m.setattr(CrawlWorkflow, "current_rule", select)
+        with pytest.raises(RuntimeError, match="metadata unavailable"):
+            crawler.crawl_company(request)
+        select.assert_not_called()
+    env["workflow"].save_blueprint("co", 1, API_BASE, active=True)
+    env["set_handler"](lambda req: _json_page([1], total=1))
+    assert crawler.crawl_company(request).verification_outcome == "COMPLETE"
+
+
+def test_scheduled_partial_retries_are_bounded(env):
+    env["workflow"].save_blueprint(
+        "co", 1, {**API_BASE, "pagination": {"mode": "page", "param": "page", "start": 1, "step": 1}}, active=True
+    )
+    env["set_handler"](lambda req: _json_page([1, 2]))
+    request = CrawlRequest(company_id="co", company_name="Example", website=SITE, run_id="bounded")
+    result = env["make_service"]().crawl_company(request, scheduled=True)
+    assert result.stop_reason == "duplicate_page"
+    assert len(env["calls"]) == 6
+    assert len(env["jobs"].list_crawl_runs(company_id="co")) == 3
+
+
+def test_scheduled_retry_recovers_and_stops(env):
+    env["workflow"].save_blueprint(
+        "co", 1, {**API_BASE, "pagination": {"mode": "page", "param": "page", "start": 1, "step": 1}}, active=True
+    )
+    pages = iter([_json_page([1]), _json_page([1]), _json_page([1, 2], total=2)])
+    env["set_handler"](lambda req: next(pages))
+    request = CrawlRequest(company_id="co", company_name="Example", website=SITE, run_id="recovered")
+    result = env["make_service"]().crawl_company(request, scheduled=True)
+    assert result.verification_outcome == "COMPLETE"
+    assert len(env["calls"]) == 3
+    assert result.crawl_run_id != request.run_id
+
+
+def test_failed_checkpoint_read_allows_immediate_resume(env, monkeypatch):
+    env["workflow"].save_blueprint(
+        "co", 1, {**API_BASE, "pagination": {"mode": "page", "param": "page", "start": 1, "step": 1}}, active=True
+    )
+    pages = iter([_json_page([1], total=2), _json_page([2], total=2)])
+    env["set_handler"](lambda req: next(pages))
+    crawler = env["make_service"](batch_page_limit=1)
+    crawler.crawl_company(CrawlRequest(company_id="co", company_name="Example", website=SITE, partial_retry=1))
+    payload = env["dispatcher"].pop_next("crawl")["payload"]
+    assert payload["partial_retry"] == 1
+    request = CrawlRequest.model_validate(payload)
+    with monkeypatch.context() as m:
+        m.setattr(env["checkpoints"], "load", Mock(side_effect=RuntimeError("Redis interrupted")))
+        with pytest.raises(RuntimeError, match="Redis interrupted"):
+            crawler.crawl_company(request, scheduled=True)
+    assert crawler.crawl_company(request, scheduled=True).verification_outcome == "COMPLETE"

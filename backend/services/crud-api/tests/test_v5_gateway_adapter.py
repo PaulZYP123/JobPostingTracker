@@ -571,12 +571,35 @@ def test_google_session_lifecycle(gateway_env, monkeypatch):
     app.state.user_repo.update_user(uid, is_active=False)
     assert not client.get(path, headers=_gw_headers()).json()["authenticated"]
 
-    # Pre-OAuth unlinked active user links once on verified Google login and keeps existing user_id
+    # Pre-OAuth unlinked active user requires explicit owner confirmation before linking and keeps existing user_id
     app.state.user_repo.create_user(user_id="usr_legacy", email="legacy@example.com")
-    legacy_login = _sign_in_google(
-        client, monkeypatch, sub="legacy-google-sub", email="legacy@example.com"
+    ch_legacy = client.get("/gateway/api/v1/auth/csrf", headers=_gw_headers()).json()
+    monkeypatch.setattr(
+        browser_auth.id_token,
+        "verify_oauth2_token",
+        lambda t, tr, audience: {
+            "sub": "legacy-google-sub",
+            "email": "legacy@example.com",
+            "email_verified": True,
+            "nonce": ch_legacy["nonce"],
+            "exp": int(time.time()) + 3600,
+        },
     )
-    assert legacy_login["user_id"] == "usr_legacy"
+    pending_legacy = client.post(
+        path,
+        headers=_gw_headers(**{"X-CSRFToken": ch_legacy["csrf_token"]}),
+        json={"credential": uuid.uuid4().hex},
+    )
+    assert pending_legacy.status_code == 409
+    assert pending_legacy.json()["link_confirmation_required"] is True
+    assert not client.get(path, headers=_gw_headers()).json()["authenticated"]
+    confirm_legacy = client.post(
+        path,
+        headers=_gw_headers(**{"X-CSRFToken": pending_legacy.json()["csrf_token"]}),
+        json={"confirm_link": True, "link_token": pending_legacy.json()["link_token"]},
+    )
+    assert confirm_legacy.status_code == 200
+    assert confirm_legacy.json()["user_id"] == "usr_legacy"
     # Once linked, a different Google account with the same email is still rejected
     ch2 = client.get("/gateway/api/v1/auth/csrf", headers=_gw_headers()).json()
     monkeypatch.setattr(

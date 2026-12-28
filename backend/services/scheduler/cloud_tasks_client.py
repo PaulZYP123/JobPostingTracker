@@ -1,4 +1,4 @@
-"""GCP Cloud Tasks client wrapper for independent Crawl and Notification queues (V2 Step 5)."""
+"""GCP Cloud Tasks client wrapper for independent HTTP crawl, browser crawl, and notification queues."""
 
 from __future__ import annotations
 
@@ -7,8 +7,10 @@ import os
 import re
 from dataclasses import dataclass
 from typing import Any, Literal, Optional, Protocol
+from urllib.parse import urlsplit
 
-QueueName = Literal["crawl", "notification"]
+QueueName = Literal["crawl", "crawl_browser", "notification"]
+AuthMode = Literal["oidc", "hybrid", "shared_token"]
 
 
 def sanitize_cloud_task_id(task_key: str) -> str:
@@ -20,6 +22,7 @@ def sanitize_cloud_task_id(task_key: str) -> str:
 
 
 DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS = 300
+DEFAULT_CRAWL_BROWSER_DISPATCH_DEADLINE_SECONDS = 300
 DEFAULT_NOTIFICATION_DISPATCH_DEADLINE_SECONDS = 120
 
 
@@ -28,35 +31,86 @@ def _clamp_dispatch_deadline(seconds: int) -> int:
     return max(15, min(1800, int(seconds)))
 
 
+def _origin_of(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else url.rstrip("/")
+
+
 @dataclass(frozen=True)
 class CloudTasksConfig:
     project_id: str
     location: str = "us-central1"
     crawl_queue: str = "jobalerts-crawl-queue"
+    browser_crawl_queue: str = ""
     notification_queue: str = "jobalerts-notification-queue"
     target_base_url: str = "http://34.42.168.179:8003"
+    crawl_target_url: str = ""
+    crawl_browser_target_url: str = ""
+    notification_target_url: str = ""
     auth_token: str = ""
+    auth_mode: AuthMode = "shared_token"
+    oidc_service_account: str = ""
+    crawl_oidc_service_account: str = ""
+    crawl_oidc_audience: str = ""
+    crawl_browser_oidc_service_account: str = ""
+    crawl_browser_oidc_audience: str = ""
+    notification_oidc_service_account: str = ""
+    notification_oidc_audience: str = ""
     crawl_dispatch_deadline_seconds: int = DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS
+    crawl_browser_dispatch_deadline_seconds: int = DEFAULT_CRAWL_BROWSER_DISPATCH_DEADLINE_SECONDS
     notification_dispatch_deadline_seconds: int = DEFAULT_NOTIFICATION_DISPATCH_DEADLINE_SECONDS
 
     @classmethod
     def from_env(cls) -> "CloudTasksConfig":
+        shared_sa = os.getenv("CLOUD_TASKS_OIDC_SERVICE_ACCOUNT", "").strip()
+        crawl_sa = os.getenv("CLOUD_TASKS_CRAWL_OIDC_SERVICE_ACCOUNT", "").strip() or shared_sa
+        browser_sa = os.getenv("CLOUD_TASKS_CRAWL_BROWSER_OIDC_SERVICE_ACCOUNT", "").strip() or shared_sa
+        notify_sa = os.getenv("CLOUD_TASKS_NOTIFICATION_OIDC_SERVICE_ACCOUNT", "").strip() or shared_sa
+
+        raw_mode = os.getenv("CLOUD_TASKS_AUTH_MODE", "").strip().lower()
+        if raw_mode in ("oidc", "hybrid", "shared_token"):
+            auth_mode: AuthMode = raw_mode  # type: ignore[assignment]
+        elif crawl_sa or browser_sa or notify_sa:
+            auth_mode = "oidc"
+        else:
+            auth_mode = "shared_token"
+
         return cls(
             project_id=os.getenv("GCP_PROJECT_ID", "jobalerts-vm-7429"),
             location=os.getenv("CLOUD_TASKS_LOCATION", "us-central1"),
             crawl_queue=os.getenv("CLOUD_TASKS_CRAWL_QUEUE", "jobalerts-crawl-queue"),
+            browser_crawl_queue=os.getenv("CLOUD_TASKS_CRAWL_BROWSER_QUEUE", "").strip(),
             notification_queue=os.getenv(
                 "CLOUD_TASKS_NOTIFICATION_QUEUE", "jobalerts-notification-queue"
             ),
             target_base_url=os.getenv(
                 "CLOUD_TASKS_TARGET_BASE_URL", "http://34.42.168.179:8003"
             ).rstrip("/"),
+            crawl_target_url=os.getenv("CLOUD_TASKS_CRAWL_TARGET_URL", "").strip().rstrip("/"),
+            crawl_browser_target_url=os.getenv("CLOUD_TASKS_CRAWL_BROWSER_TARGET_URL", "").strip().rstrip("/"),
+            notification_target_url=os.getenv("CLOUD_TASKS_NOTIFICATION_TARGET_URL", "").strip().rstrip("/"),
             auth_token=os.getenv("CLOUD_TASKS_AUTH_TOKEN", ""),
+            auth_mode=auth_mode,
+            oidc_service_account=shared_sa,
+            crawl_oidc_service_account=crawl_sa,
+            crawl_oidc_audience=os.getenv("CLOUD_TASKS_CRAWL_OIDC_AUDIENCE", "").strip().rstrip("/"),
+            crawl_browser_oidc_service_account=browser_sa,
+            crawl_browser_oidc_audience=os.getenv("CLOUD_TASKS_CRAWL_BROWSER_OIDC_AUDIENCE", "").strip().rstrip("/"),
+            notification_oidc_service_account=notify_sa,
+            notification_oidc_audience=os.getenv("CLOUD_TASKS_NOTIFICATION_OIDC_AUDIENCE", "").strip().rstrip("/"),
             crawl_dispatch_deadline_seconds=_clamp_dispatch_deadline(
                 int(
                     os.getenv(
                         "CLOUD_TASKS_CRAWL_DISPATCH_DEADLINE_SECONDS",
                         str(DEFAULT_CRAWL_DISPATCH_DEADLINE_SECONDS),
+                    )
+                )
+            ),
+            crawl_browser_dispatch_deadline_seconds=_clamp_dispatch_deadline(
+                int(
+                    os.getenv(
+                        "CLOUD_TASKS_CRAWL_BROWSER_DISPATCH_DEADLINE_SECONDS",
+                        str(DEFAULT_CRAWL_BROWSER_DISPATCH_DEADLINE_SECONDS),
                     )
                 )
             ),
@@ -71,18 +125,43 @@ class CloudTasksConfig:
         )
 
     def queue_id(self, queue: QueueName) -> str:
-        return self.crawl_queue if queue == "crawl" else self.notification_queue
+        if queue == "crawl":
+            return self.crawl_queue
+        if queue == "crawl_browser":
+            return self.browser_crawl_queue or self.crawl_queue
+        return self.notification_queue
 
     def target_url(self, queue: QueueName) -> str:
-        path = "/tasks/crawl" if queue == "crawl" else "/tasks/notification"
-        return f"{self.target_base_url}{path}"
+        if queue == "crawl":
+            return self.crawl_target_url or f"{self.target_base_url}/tasks/crawl"
+        if queue == "crawl_browser":
+            if self.crawl_browser_target_url:
+                return self.crawl_browser_target_url
+            return self.crawl_target_url or f"{self.target_base_url}/tasks/crawl"
+        return self.notification_target_url or f"{self.target_base_url}/tasks/notification"
+
+    def oidc_service_account_for(self, queue: QueueName) -> str:
+        if queue == "crawl":
+            return self.crawl_oidc_service_account or self.oidc_service_account
+        if queue == "crawl_browser":
+            return self.crawl_browser_oidc_service_account or self.crawl_oidc_service_account or self.oidc_service_account
+        return self.notification_oidc_service_account or self.oidc_service_account
+
+    def oidc_audience_for(self, queue: QueueName) -> str:
+        if queue == "crawl" and self.crawl_oidc_audience:
+            return self.crawl_oidc_audience
+        if queue == "crawl_browser" and self.crawl_browser_oidc_audience:
+            return self.crawl_browser_oidc_audience
+        if queue == "notification" and self.notification_oidc_audience:
+            return self.notification_oidc_audience
+        return _origin_of(self.target_url(queue))
 
     def dispatch_deadline_seconds(self, queue: QueueName) -> int:
-        return _clamp_dispatch_deadline(
-            self.crawl_dispatch_deadline_seconds
-            if queue == "crawl"
-            else self.notification_dispatch_deadline_seconds
-        )
+        if queue == "crawl":
+            return _clamp_dispatch_deadline(self.crawl_dispatch_deadline_seconds)
+        if queue == "crawl_browser":
+            return _clamp_dispatch_deadline(self.crawl_browser_dispatch_deadline_seconds)
+        return _clamp_dispatch_deadline(self.notification_dispatch_deadline_seconds)
 
 
 class TaskDispatcher(Protocol):
@@ -102,16 +181,21 @@ class TaskDispatcher(Protocol):
 
 
 class CloudTasksDispatcher:
-    """Enqueues and inspects real HTTP tasks in Google Cloud Tasks via ADC / VM metadata."""
+    """Enqueues and inspects HTTP tasks in Google Cloud Tasks via ADC with OIDC authentication."""
 
     backend_name = "gcp_cloud_tasks"
 
-    def __init__(self, config: Optional[CloudTasksConfig] = None) -> None:
+    def __init__(
+        self,
+        config: Optional[CloudTasksConfig] = None,
+        *,
+        client: Optional[Any] = None,
+    ) -> None:
         from google.cloud import tasks_v2
 
         self.config = config or CloudTasksConfig.from_env()
         self._tasks_v2 = tasks_v2
-        self._client = tasks_v2.CloudTasksClient()
+        self._client = client if client is not None else tasks_v2.CloudTasksClient()
 
     def _queue_path(self, queue: QueueName) -> str:
         return self._client.queue_path(
@@ -142,20 +226,36 @@ class CloudTasksDispatcher:
         target_url = self.config.target_url(queue)
 
         headers = {"Content-Type": "application/json"}
-        if self.config.auth_token:
+        oidc_sa = self.config.oidc_service_account_for(queue)
+        oidc_token = None
+        if oidc_sa and self.config.auth_mode in ("oidc", "hybrid"):
+            if not target_url.startswith("https://"):
+                raise ValueError(f"Cloud Tasks OIDC delivery requires an HTTPS target URL: {target_url}")
+            oidc_token = self._tasks_v2.OidcToken(
+                service_account_email=oidc_sa,
+                audience=self.config.oidc_audience_for(queue),
+            )
+        elif self.config.auth_mode == "oidc":
+            raise ValueError(f"CLOUD_TASKS_AUTH_MODE=oidc requires an OIDC service account for queue {queue}")
+
+        if self.config.auth_token and self.config.auth_mode in ("shared_token", "hybrid"):
             headers["X-CloudTasks-Token"] = self.config.auth_token
 
         body_payload = {**payload, "task_key": task_key}
         deadline_seconds = self.config.dispatch_deadline_seconds(queue)
+        http_kwargs: dict[str, Any] = {
+            "http_method": self._tasks_v2.HttpMethod.POST,
+            "url": target_url,
+            "headers": headers,
+            "body": json.dumps(body_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
+        }
+        if oidc_token is not None:
+            http_kwargs["oidc_token"] = oidc_token
+
         task = self._tasks_v2.Task(
             name=task_name,
             dispatch_deadline={"seconds": deadline_seconds},
-            http_request=self._tasks_v2.HttpRequest(
-                http_method=self._tasks_v2.HttpMethod.POST,
-                url=target_url,
-                headers=headers,
-                body=json.dumps(body_payload, sort_keys=True, ensure_ascii=False).encode("utf-8"),
-            ),
+            http_request=self._tasks_v2.HttpRequest(**http_kwargs),
         )
 
         try:
@@ -167,6 +267,7 @@ class CloudTasksDispatcher:
                 "cloud_task_name": created_task.name,
                 "target_url": target_url,
                 "dispatch_deadline_seconds": deadline_seconds,
+                "oidc_service_account": oidc_sa if oidc_token is not None else None,
                 "deduplicated": False,
                 "payload": body_payload,
             }
@@ -178,6 +279,7 @@ class CloudTasksDispatcher:
                 "cloud_task_name": task_name,
                 "target_url": target_url,
                 "dispatch_deadline_seconds": deadline_seconds,
+                "oidc_service_account": oidc_sa if oidc_token is not None else None,
                 "deduplicated": True,
                 "payload": body_payload,
             }
@@ -253,9 +355,21 @@ class InMemoryCloudTasksDispatcher:
 
     def __init__(self, *, max_attempts: int = 3) -> None:
         self.max_attempts = max_attempts
-        self._seen_names: dict[QueueName, set[str]] = {"crawl": set(), "notification": set()}
-        self._queues: dict[QueueName, list[dict[str, Any]]] = {"crawl": [], "notification": []}
-        self.dead_letter: dict[QueueName, list[dict[str, Any]]] = {"crawl": [], "notification": []}
+        self._seen_names: dict[QueueName, set[str]] = {
+            "crawl": set(),
+            "crawl_browser": set(),
+            "notification": set(),
+        }
+        self._queues: dict[QueueName, list[dict[str, Any]]] = {
+            "crawl": [],
+            "crawl_browser": [],
+            "notification": [],
+        }
+        self.dead_letter: dict[QueueName, list[dict[str, Any]]] = {
+            "crawl": [],
+            "crawl_browser": [],
+            "notification": [],
+        }
 
     def enqueue(
         self,

@@ -14,6 +14,7 @@ export interface Service {
   current(): Promise<User | null>;
   authChallenge?(): Promise<AuthChallenge>;
   google(credential?: string): Promise<void>;
+  alerts?(enabled?: boolean): Promise<boolean>;
   logout(): Promise<void>;
   subscriptions(): Promise<Company[]>;
   discover(): Promise<Company[]>;

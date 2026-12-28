@@ -1,0 +1,44 @@
+[
+  {
+    "workers": 1,
+    "tasks": 100,
+    "attempts": 100,
+    "drain_seconds": [
+      1.4866,
+      1.4616,
+      1.4693,
+      1.4578,
+      1.5261
+    ],
+    "median_seconds": 1.4693,
+    "tasks_per_second": 68.06
+  },
+  {
+    "workers": 4,
+    "tasks": 100,
+    "attempts": 100,
+    "drain_seconds": [
+      0.4334,
+      0.4675,
+      0.4986,
+      0.504,
+      0.4431
+    ],
+    "median_seconds": 0.4675,
+    "tasks_per_second": 213.9
+  },
+  {
+    "workers": 4,
+    "tasks": 100,
+    "attempts": 120,
+    "drain_seconds": [
+      0.5019,
+      0.4927,
+      0.483,
+      0.4984,
+      0.5086
+    ],
+    "median_seconds": 0.4984,
+    "tasks_per_second": 200.64
+  }
+]

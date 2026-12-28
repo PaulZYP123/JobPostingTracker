@@ -1,0 +1,19 @@
+{
+  "attempts": 11,
+  "provider_calls": 1,
+  "files": 1,
+  "retries": [
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent",
+    "skipped_already_sent"
+  ],
+  "accepted": 1,
+  "duplicate_rate": 0.0
+}

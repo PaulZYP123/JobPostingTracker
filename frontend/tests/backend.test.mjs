@@ -192,3 +192,24 @@ test("restore shows the account before subscriptions and filters a fast catalog"
   assert.deepEqual(lists.others, []);
   assert.equal(paths.length, 3);
 });
+
+test("email alert preferences use the signed-in profile and protected PATCH", async (t) => {
+  const api = createBackend("/gateway/api/v1");
+  let enabled = true;
+  t.mock.method(globalThis, "fetch", async (url, init) => {
+    if (url.pathname.endsWith("/auth/session"))
+      return Response.json({ authenticated: true, user_id: "u1", email: "a@example.org" });
+    if (url.pathname.endsWith("/auth/csrf")) return Response.json({ csrf_token: "csrf" });
+    assert.equal(url.pathname, "/gateway/api/v1/users/u1");
+    if (init.method) {
+      assert.equal(init.method, "PATCH");
+      assert.equal(init.headers["X-CSRFToken"], "csrf");
+      enabled = JSON.parse(init.body).notification_turned_on;
+    }
+    return Response.json({ notification_turned_on: enabled });
+  });
+  await api.current();
+  assert.equal(await api.alerts(), true);
+  assert.equal(await api.alerts(false), false);
+  assert.equal(await api.alerts(true), true);
+});

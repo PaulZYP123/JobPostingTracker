@@ -10,6 +10,7 @@ from django.urls import URLPattern, URLResolver, path, re_path
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 
+from services.notification.unsubscribe import confirmation
 from discovery import DiscoveryWorkflow
 from gateway_auth import GatewayTokenVerifier
 from gateway_views import (
@@ -76,6 +77,7 @@ def build_urlpatterns(
 
     patterns: list[Union[URLPattern, URLResolver]] = [
         path("admin/", admin.site.urls),
+        re_path(r"^(?:gateway/api/v1/|api/v1/)?unsubscribe/?$", confirmation, {"user_repo": user_repo}),
     ]
     for prefix in ("", "api/v1/"):
         patterns.extend(

@@ -1,0 +1,65 @@
+[
+  {
+    "trial": 1,
+    "workers": 1,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 1,
+    "workers": 4,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 1,
+    "workers": 8,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 2,
+    "workers": 4,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 2,
+    "workers": 8,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 2,
+    "workers": 1,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 3,
+    "workers": 8,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 3,
+    "workers": 1,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  },
+  {
+    "trial": 3,
+    "workers": 4,
+    "runs": 200,
+    "input_rows": 12000,
+    "staged_rows": 10000
+  }
+]

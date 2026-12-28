@@ -15,7 +15,7 @@ from databases.jobs.repository import JobRepository, MySQLConfig
 from databases.subscriptions.repository import SubscriptionRepository
 from databases.users.repository import UserRepository
 from services.crawler.extractors import DiscoveryResult, RawJobCandidate
-from services.crawler.service import CrawlerService
+from services.crawler.tests.legacy_service import LegacyCrawlerService
 from services.crawler.utils import compute_content_hash
 from services.notification.app import create_app
 from services.notification.models import ManualPipelineRequest
@@ -136,7 +136,7 @@ def test_complete_manual_flow_and_no_duplicate_resends(repos, tmp_path: Path) ->
 
     c1 = _gh_candidate(1001, "Senior Backend Engineer")
     c2 = _gh_candidate(1002, "Account Executive, AI Sales")
-    crawler = CrawlerService(
+    crawler = LegacyCrawlerService(
         repository=job_repo,
         fetcher=FakeFetcher(
             [DiscoveryResult(strategy_used="structured_api:greenhouse", candidates=[c1, c2], is_complete=True)]
@@ -144,6 +144,7 @@ def test_complete_manual_flow_and_no_duplicate_resends(repos, tmp_path: Path) ->
     )
     provider = ConsoleFileEmailProvider(outbox_dir=tmp_path / "outbox")
     notifier = NotificationService(
+        legacy_matching=True,
         job_repo=job_repo,
         user_repo=user_repo,
         sub_repo=sub_repo,
@@ -223,6 +224,7 @@ def test_failed_delivery_can_be_retried_safely(repos) -> None:
 
     provider = RecordingEmailProvider(fail_modes=["fail", "ok"])
     notifier = NotificationService(
+        legacy_matching=True,
         job_repo=job_repo,
         user_repo=user_repo,
         sub_repo=sub_repo,
@@ -291,6 +293,7 @@ def test_late_discovered_job_remains_eligible_for_next_digest_regardless_of_post
 
     provider = RecordingEmailProvider()
     notifier = NotificationService(
+        legacy_matching=True,
         job_repo=job_repo,
         user_repo=user_repo,
         sub_repo=sub_repo,
@@ -363,6 +366,7 @@ def test_crash_after_send_marks_ambiguous_and_prevents_blind_resend(repos, monke
 
     provider = RecordingEmailProvider()
     notifier = NotificationService(
+        legacy_matching=True,
         job_repo=job_repo,
         user_repo=user_repo,
         sub_repo=sub_repo,
@@ -446,7 +450,7 @@ def test_first_digest_all_pages_with_company_specific_filters(repos):
         ("unfollowed", "other", "Engineer", "Remote", True),
     ])
     provider = RecordingEmailProvider()
-    service = NotificationService(job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
+    service = NotificationService(legacy_matching=True, job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
     first = service.send_digest_for_user(user_id="alice", digest_key="2026-12-13-09")
     expected = {("alpha", f"job-{i}") for i in range(501)} | {("alpha", "remote"), ("beta", "job-0")}
     assert first.status == "sent" and first.job_count == len(expected)
@@ -473,7 +477,7 @@ def test_job_discovered_inside_send_is_delivered_next_time(repos):
             return super().send(message)
 
     provider = InsertDuringSend()
-    service = NotificationService(job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
+    service = NotificationService(legacy_matching=True, job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
     first = service.send_digest_for_user(user_id="alice", digest_key="09")
     second = service.send_digest_for_user(user_id="alice", digest_key="11")
     assert [j.unique_key for j in first.jobs] == ["early"]
@@ -489,7 +493,7 @@ def test_failed_digest_retry_excludes_inactive_and_already_delivered_jobs(repos)
     subs.subscribe(user_id="alice", company_id="acme")
     _seed_jobs(jobs, [("acme", key, "Analyst", None, True) for key in ("closed", "open")])
     provider = RecordingEmailProvider(fail_modes=["fail", "fail"])
-    service = NotificationService(job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
+    service = NotificationService(legacy_matching=True, job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
     failed = service.send_digest_for_user(user_id="alice", digest_key="09")
     assert failed.status == "failed"
     run = jobs.start_crawl_run(company_id="acme", company_name=["Acme"], career_url="https://example.org/jobs")
@@ -518,6 +522,7 @@ def test_digest_reaches_matching_job_beyond_500_listings(repos):
 
     provider = RecordingEmailProvider()
     service = NotificationService(
+        legacy_matching=True,
         job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider, job_page_size=200
     )
     res = service.send_digest_for_user(user_id="alice_500", digest_key="2026-12-14-01")
@@ -563,6 +568,7 @@ def test_digest_pagination_tied_timestamps_across_page_boundaries_no_dupes_or_sk
 
     provider = RecordingEmailProvider()
     service = NotificationService(
+        legacy_matching=True,
         job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider, job_page_size=40
     )
     selected = service.select_eligible_jobs_for_user("bob_ties")

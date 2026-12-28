@@ -16,6 +16,7 @@ from databases.users.repository import UserRepository
 from services.crawler.models import CrawlRequest
 from services.crawler.service import CrawlerService
 
+from .unsubscribe import unsubscribe_url
 from .models import (
     CompanyCrawlSummary,
     DigestDeliveryResult,
@@ -43,6 +44,11 @@ def make_digest_id(user_id: str, digest_key: str) -> str:
     return identifier if len(identifier) <= 64 else hashlib.sha256(identifier.encode()).hexdigest()
 
 
+def _employment_type(value: Optional[str]) -> str:
+    key = "".join(c for c in (value or "").casefold() if c.isalnum())
+    return "intern" if key in {"coop", "intern", "internship"} else key
+
+
 def _matches(value: Optional[str], preferences: list[str]) -> bool:
     """An empty filter accepts all values, including a missing job location."""
     normalized = " ".join((value or "").casefold().split())
@@ -64,7 +70,8 @@ def _matches_subscription(job: dict[str, Any], sub: dict[str, Any]) -> bool:
     return (
         _company_matches(job, sub)
         and _matches(job["title"], sub["target_jobs"])
-        and locations_match(job.get("location"), sub.get("target_locations", []))
+        and any(locations_match(location, sub.get("target_locations", []))
+                for location in job.get("locations") or [job.get("location")])
     )
 
 
@@ -79,12 +86,17 @@ class NotificationService:
         sub_repo: SubscriptionRepository,
         email_provider: EmailProvider,
         crawler_service: Optional[CrawlerService] = None,
+        legacy_matching: bool = False,
         job_page_size: Optional[int] = None,
     ) -> None:
         self.job_repo = job_repo
         self.user_repo = user_repo
         self.sub_repo = sub_repo
         self.email_provider = email_provider
+        # Keep the legacy local outbox available without public link configuration.
+        self.legacy_matching = legacy_matching
+        self.include_unsubscribe = bool(os.getenv("EMAIL_UNSUBSCRIBE_URL") or os.getenv("EMAIL_UNSUBSCRIBE_SECRET")
+                       or getattr(email_provider, "name", None) in ("smtp", "resend"))
         self.crawler_service = crawler_service or CrawlerService(repository=job_repo, sub_repo=sub_repo)
         resolved_page_size = (
             int(job_page_size)
@@ -99,19 +111,19 @@ class NotificationService:
     def select_eligible_jobs_for_user(self, user_id: str) -> list[dict[str, Any]]:
         """Select active, undelivered jobs matching a user's subscriptions.
 
-        Include all matches on the first send. Later sends exclude the exact jobs
-        already delivered, so jobs discovered during delivery cannot fall through
-        a timestamp cutoff.
+        V6 uses employer posting timestamps and excludes previously delivered jobs.
         """
         subscriptions = self.sub_repo.list_subscriptions_for_user(user_id, active_only=True)
         if not subscriptions:
             return []
 
         user = self.user_repo.get_user(user_id)
-        if not user:
+        if not user or not user["is_active"] or not user["notification_turned_on"]:
             return []
         started = time.perf_counter()
-        employment_types = {value.casefold() for value in user.get("target_employment_type", [])}
+        now = int(time.time())
+        cutoff = user["last_notified_at"]
+        employment_types = {_employment_type(value) for value in user.get("target_employment_type", [])}
         delivered_keys = self.user_repo.list_delivered_job_keys(user_id)
         matched: list[dict[str, Any]] = []
         seen_in_selection: set[tuple[str, str]] = set()
@@ -134,7 +146,13 @@ class NotificationService:
                 key = (job["company_id"], job["unique_key"])
                 if key in delivered_keys or key in seen_in_selection:
                     continue
-                if employment_types and (job.get("employment_type") or "").casefold() not in employment_types:
+                if not self.legacy_matching:
+                    posted = job.get("posted_at")
+                    if posted is None or posted > now:
+                        continue
+                    if (cutoff is None and posted < now - 30 * 86400) or (cutoff is not None and posted <= cutoff):
+                        continue
+                if employment_types and _employment_type(job.get("employment_type")) not in employment_types:
                     continue
                 if not _matches_subscription(job, sub):
                     continue
@@ -167,10 +185,17 @@ class NotificationService:
 
         resolved_key = digest_key or default_digest_key()
         digest_id = make_digest_id(user_id, resolved_key)
+        existing = self.user_repo.get_digest(digest_id)
+        # A stored acceptance receipt needs only bookkeeping, even after opt-out.
+        if (not self.legacy_matching and existing and existing["status"] == "ambiguous"
+                and existing.get("provider_message_id") and existing.get("sent_at") is not None):
+            existing = self.user_repo.mark_digest_sent(
+                digest_id=digest_id, provider_message_id=existing["provider_message_id"],
+                sent_at=existing["sent_at"],
+            )
         if not user["is_active"] or not user.get("notification_turned_on", True):
             return self._empty_digest(user, digest_id, resolved_key)
 
-        existing = self.user_repo.get_digest(digest_id)
         if existing is not None:
             if existing["status"] == "sent":
                 jobs = self._hydrate_digest_jobs(existing["included_jobs"])
@@ -308,6 +333,8 @@ class NotificationService:
                         website=item["career_url"],
                         target_job=item["target_job"],
                         max_jobs=request.max_jobs_per_company,
+                        discover_blueprint=self.job_repo.config.is_postgres,
+                        reconcile=self.job_repo.config.is_postgres,
                     )
                 )
                 crawled_summaries.append(
@@ -358,10 +385,19 @@ class NotificationService:
             user=user,
             scheduled_for=digest["scheduled_for"],
             jobs=jobs,
+            unsubscribe=unsubscribe_url(user, digest["created_at"]) if self.include_unsubscribe else None,
         )
+        current = self.user_repo.get_user(user["id"])
+        if (not current or not current["is_active"] or not current["notification_turned_on"]
+                or current["email"] != outbound.to_email):
+            return self._empty_digest(user, digest_id, digest["scheduled_for"])
 
+        if getattr(self.email_provider, "name", None) == "smtp":
+            if not self.user_repo.reserve_smtp_delivery(digest_id):
+                return self.send_digest_for_user(user_id=user["id"], digest_key=digest["scheduled_for"])
         try:
             send_result = self.email_provider.send(outbound)
+            accepted_at = getattr(send_result, "accepted_at", None) or int(time.time())
         except UncertainDeliveryError as exc:
             self.user_repo.mark_digest_ambiguous(
                 digest_id=digest_id,
@@ -401,6 +437,7 @@ class NotificationService:
             updated_digest = self.user_repo.mark_digest_sent(
                 digest_id=digest_id,
                 provider_message_id=send_result.provider_message_id,
+                sent_at=accepted_at,
             )
         except Exception as record_exc:
             err = (
@@ -411,6 +448,7 @@ class NotificationService:
                 self.user_repo.mark_digest_ambiguous(
                     digest_id=digest_id,
                     provider_message_id=send_result.provider_message_id,
+                    accepted_at=accepted_at,
                     error_message=err,
                 )
             except Exception:
@@ -420,7 +458,7 @@ class NotificationService:
                 user_id=user["id"],
                 email=user["email"],
                 scheduled_for=digest["scheduled_for"],
-                status="ambiguous",
+                status="failed" if not self.legacy_matching else "ambiguous",
                 job_count=len(jobs),
                 provider_name=send_result.provider_name,
                 provider_message_id=send_result.provider_message_id,
@@ -459,8 +497,11 @@ class NotificationService:
             target_job=row.get("target_job", []),
             unique_key=row["unique_key"],
             title=row["title"],
-            location=row.get("location"),
+            location=" | ".join(row.get("locations") or []) or row.get("location"),
+            locations=row.get("locations") or (row["location"].split(" | ") if row.get("location") else []),
+            qualifications=row.get("qualifications"),
             department=row.get("department"),
+            employment_type=row.get("employment_type"),
             posted_at=row.get("posted_at"),
             first_seen_at=row["first_seen_at"],
             canonical_url=row["canonical_url"],
@@ -473,6 +514,7 @@ def _render_digest_email(
     user: dict[str, Any],
     scheduled_for: str,
     jobs: list[DigestJobItem],
+    unsubscribe: Optional[str] = None,
 ) -> OutboundEmail:
     greeting = user.get("display_name") or user["email"]
     subject = f"[JobAlerts] {len(jobs)} matching job(s) for {scheduled_for}"
@@ -483,33 +525,30 @@ def _render_digest_email(
         f"Here are {len(jobs)} job posting(s) matching your subscriptions ({scheduled_for}):",
         "",
     ]
-    html_items: list[str] = []
+    groups: dict[str, list[DigestJobItem]] = {}
+    for job in jobs:
+        groups.setdefault(job.company_id, []).append(job)
 
-    for idx, job in enumerate(jobs, start=1):
-        company_label = ", ".join(job.company_name)
-        loc = job.location or "N/A"
-        dept = job.department or "N/A"
-        text_lines.append(
-            f"{idx}. [{company_label}] {job.title} | {loc} | {dept} | {job.canonical_url}"
-        )
-        html_items.append(
-            "<li>"
-            f"<strong>[{html.escape(company_label)}]</strong> "
-            f"<a href=\"{html.escape(job.canonical_url)}\">{html.escape(job.title)}</a> "
-            f"&mdash; {html.escape(loc)} ({html.escape(dept)})"
-            "</li>"
-        )
-
-    text_lines.extend(["", f"Digest ID: {digest_id}"])
-    html_body = (
-        f"<html><body>"
-        f"<p>Hi {html.escape(greeting)},</p>"
-        f"<p>Here are <strong>{len(jobs)}</strong> job posting(s) matching your subscriptions "
-        f"({html.escape(scheduled_for)}):</p>"
-        f"<ol>{''.join(html_items)}</ol>"
-        f"<p style='color:#666;font-size:12px;'>Digest ID: {html.escape(digest_id)}</p>"
-        f"</body></html>"
-    )
+    sections = [f"<p>Hi {html.escape(greeting)},</p>", f"<p>{len(jobs)} matching jobs</p>"]
+    for company_id, listings in groups.items():
+        label = ", ".join(listings[0].company_name) or company_id
+        text_lines.append(label)
+        sections.append(f"<details open><summary>{html.escape(label)}</summary><ul>")
+        for job in listings:
+            info = f"{job.location or 'Location unspecified'} | {job.employment_type or 'Type unspecified'}"
+            text_lines.append(f"- {job.title} | {info} | {job.canonical_url}")
+            sections.append(
+                f'<li><a href="{html.escape(job.canonical_url)}">{html.escape(job.title)}</a>'
+                f' &mdash; {html.escape(info)}</li>'
+            )
+        sections.append("</ul></details>")
+        text_lines.append("")
+    if unsubscribe:
+        text_lines.append(f"Unsubscribe: {unsubscribe}")
+        sections.append(f'<a style="display:inline-block;padding:10px;border:1px solid" '
+                        f'href="{html.escape(unsubscribe)}">Unsubscribe</a>')
+    text_lines.append(f"Digest ID: {digest_id}")
+    html_body = "<html><body>" + "".join(sections) + "</body></html>"
 
     return OutboundEmail(
         digest_id=digest_id,

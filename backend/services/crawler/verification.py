@@ -86,6 +86,10 @@ def verify_crawl(
     effective_stop = stop_reason or (source_evidence.get("pagination") or {}).get("stop_reason")
     allowed = {host.strip().lower() for host in allowed_hosts if isinstance(host, str) and host.strip()}
 
+    if source_evidence.get("conflict"):
+        return _invalid(source_evidence["conflict"], reported_total=reported_total,
+                        previous_job_count=previous_job_count, stop_reason=effective_stop)
+
     # 1. Validate reported_total type & sign
     if reported_total is not None and (type(reported_total) is not int or reported_total < 0):
         return _invalid(

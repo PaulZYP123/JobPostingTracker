@@ -1,6 +1,6 @@
 # Task 4 manual checks
 
-Executed and passed in isolated sandbox on 2026-12-27 (see Execution log below).
+The original sandbox run left two live pagination checks open. Both passed in the [follow-up](#live-pagination-follow-up) on 2026-12-27.
 
 ## Setup
 
@@ -100,3 +100,14 @@ Stop the disposable Redis server (`redis-cli -s "$TMP_REDIS/redis.sock" SHUTDOWN
   - Replaying batch 1 returned `deduplicated=true` (`skipped_already_completed`) with 0 extra fetches.
   - Exact 80/80 job ID and canonical URL match with uninterrupted baseline; active `seed1` untouched.
   - Redis eviction recovery (`redis-cli DEL` before batch 1): resumed from PostgreSQL `staged_jobs` + `crawl_runs.checkpoint` and matched all 80/80 baseline IDs cleanly.
+
+## Live pagination follow-up
+
+On 2026-12-27, both checks passed in three runs using saved blueprints, the real crawler and a disposable PostgreSQL 16 cluster. Each company started with one active job, `seed1`. Reconciliation was disabled. The complete inventory snapshot matched before and after each crawl. Each blueprint allowed only the host in its website URL.
+
+| Board | Settings | Observed result |
+| --- | --- | --- |
+| [Benji Careers](https://careers.withbenji.com/api/v1/jobs?limit=1) | `json_api`, `items=data`, `fields={"id":"id","title":"title","url":"canonicalUrl"}`, `total=total`, `next=nextCursor`, `pagination={"mode":"cursor","param":"cursor"}`, `max_pages=3` | 3 pages, 3 distinct IDs, reported total 3, `exhausted`, verification `COMPLETE` |
+| [Salesforce Workday](https://salesforce.wd12.myworkdayjobs.com/External_Career_Site) | `ats_api`, `max_pages=3`, Workday CXS POST offsets 0, 20 and 40 | 3 pages, 60 distinct IDs, reported total 1,157, `max_pages_reached`, verification `PARTIAL` |
+
+The page limit intentionally stopped the Salesforce crawl before exhaustion. Counts can change between runs. Verify that IDs advance on each page and the verification outcome reflects coverage. NVIDIA and Mastercard returned HTTP 429 after three attempts each. Both runs preserved the seeded job. Salesforce provided the successful Workday CXS check.

@@ -29,6 +29,17 @@ class InvalidLogin(Exception):
     pass
 
 
+class AccountLinkConfirmationRequired(Exception):
+    """Raised when a verified Google login matches an unlinked existing account."""
+
+    def __init__(self, *, user_id: str, email: str, subject: str, expires: int) -> None:
+        super().__init__("Existing account requires owner confirmation before linking")
+        self.user_id = user_id
+        self.email = email
+        self.subject = subject
+        self.expires = expires
+
+
 def verify_google(credential: object, csrf: str) -> tuple[str, str, int]:
     client = os.getenv("GOOGLE_OAUTH_CLIENT_ID", "").strip()
     if not client:
@@ -39,9 +50,11 @@ def verify_google(credential: object, csrf: str) -> tuple[str, str, int]:
         claims = id_token.verify_oauth2_token(credential, Request(), audience=client)
         email = claims.get("email")
         subject = claims.get("sub")
+        issuer = claims.get("iss")
         if (
             claims.get("email_verified") is not True
             or claims.get("nonce") != digest(csrf)
+            or (issuer is not None and issuer not in ("accounts.google.com", "https://accounts.google.com"))
             or not isinstance(subject, str)
             or not subject.strip()
             or not isinstance(email, str)
@@ -71,6 +84,7 @@ def google_user(repo, credential: object, csrf: str) -> tuple[str, str]:
 def bind_google_user(
     repo, subject: str, email: str, credential_hash: str, expires: int
 ) -> None:
+    pending_link: AccountLinkConfirmationRequired | None = None
     with repo._connect() as conn, conn.cursor() as cur:
         cur.execute(
             "DELETE FROM auth_google_logins WHERE expires_at < %s", (int(time.time()),)
@@ -96,8 +110,8 @@ def bind_google_user(
             if not user["is_active"] or user["email"].lower() != email:
                 raise InvalidLogin
             return
-        # Link an active pre-OAuth legacy profile if it has no Google subject binding yet,
-        # while rejecting any attempt by a different Google subject to claim an already-linked account.
+        # Never auto-link a pre-OAuth account without explicit owner confirmation,
+        # and reject any attempt by a different Google subject to claim an already-linked account.
         cur.execute(
             "SELECT id, is_active FROM users WHERE email = %s FOR UPDATE",
             (email,),
@@ -112,16 +126,48 @@ def bind_google_user(
             )
             if cur.fetchone() is not None:
                 raise InvalidLogin
+            # Commit the single-use credential consumption in auth_google_logins, then request confirmation.
+            pending_link = AccountLinkConfirmationRequired(
+                user_id=existing["id"],
+                email=email,
+                subject=subject,
+                expires=expires,
+            )
+        else:
+            created = repo.create_user(email=email, connection=conn)
             cur.execute(
                 "INSERT INTO auth_google_identities (subject_hash, user_id) VALUES (%s, %s)",
-                (subject, existing["id"]),
+                (subject, created["id"]),
             )
-            return
-        created = repo.create_user(email=email, connection=conn)
-        cur.execute(
-            "INSERT INTO auth_google_identities (subject_hash, user_id) VALUES (%s, %s)",
-            (subject, created["id"]),
-        )
+    if pending_link is not None:
+        raise pending_link
+
+
+def confirm_google_link(repo, *, subject: str, user_id: str, email: str) -> tuple[str, str]:
+    """Bind a verified Google subject to an unlinked active account after explicit owner confirmation."""
+    clean_email = email.strip().lower()
+    try:
+        with repo._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, email, is_active FROM users WHERE id = %s FOR UPDATE",
+                (user_id,),
+            )
+            existing = cur.fetchone()
+            if not existing or not existing["is_active"] or existing["email"].lower() != clean_email:
+                raise InvalidLogin
+            cur.execute(
+                "SELECT subject_hash FROM auth_google_identities WHERE user_id = %s OR subject_hash = %s",
+                (user_id, subject),
+            )
+            if cur.fetchone() is not None:
+                raise InvalidLogin
+            cur.execute(
+                "INSERT INTO auth_google_identities (subject_hash, user_id) VALUES (%s, %s)",
+                (subject, user_id),
+            )
+    except (UniqueViolation, MySQLIntegrityError) as exc:
+        raise InvalidLogin from exc
+    return subject, clean_email
 
 
 def get_google_profile(repo, subject: str):

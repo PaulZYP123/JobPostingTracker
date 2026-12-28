@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from databases.jobs.repository import normalize_string_list, to_unix_timestamp
 
@@ -53,7 +53,16 @@ class CrawlRequest(BaseModel):
     blueprint_version: Optional[int] = Field(default=None, ge=1)
     batch_number: int = Field(default=0, ge=0)
     expected_checkpoint: Optional[dict[str, Any]] = None
+    partial_retry: int = Field(default=0, ge=0, le=2)
     batch_page_limit: Optional[int] = Field(default=None, ge=1, le=100)
+    discover_blueprint: bool = Field(
+        default=False,
+        description="Enable V6 Blueprint Discovery and automatic repair when no active blueprint exists or active extraction fails.",
+    )
+    reconcile: bool = Field(
+        default=False,
+        description="Commit verified staged crawl results into the Job DB and Career Site metadata via V6 Job Reconciliation.",
+    )
 
     @field_validator("company_name", mode="before")
     @classmethod
@@ -83,12 +92,40 @@ class ExtractedJob(BaseModel):
     title: str = Field(..., min_length=2, max_length=300)
     canonical_url: str = Field(..., min_length=8, max_length=2048)
     source_job_id: Optional[str] = Field(default=None, max_length=200)
+    locations: list[str] = Field(default_factory=list)
+    qualifications: Optional[str] = None
     location: Optional[str] = Field(default=None, max_length=300)
     department: Optional[str] = Field(default=None, max_length=200)
     employment_type: Optional[str] = Field(default=None, max_length=100)
     posted_at: Optional[int] = Field(default=None, description="Employer posting time as Unix epoch seconds.")
     description_snippet: Optional[str] = Field(default=None, max_length=2000)
     details: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_listing(cls, data):
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        locations = data.get("locations") or data.get("location") or []
+        if isinstance(locations, str):
+            locations = locations.split(" | ")
+        if isinstance(locations, dict):
+            locations = [locations]
+        if not isinstance(locations, list):
+            raise ValueError("Invalid listing locations")
+        names = []
+        for item in locations:
+            if isinstance(item, dict):
+                item = item.get("name") or item.get("location") or item.get("label") or item.get("city")
+            if isinstance(item, str) and item.strip():
+                names.append(item.strip())
+        data["locations"] = list(dict.fromkeys(names))
+        data["location"] = (" | ".join(data["locations"])[:300] or None)
+        qualifications = data.get("qualifications")
+        if isinstance(qualifications, list):
+            data["qualifications"] = "\n".join(str(q).strip() for q in qualifications if q) or None
+        return data
 
     @field_validator("posted_at", mode="before")
     @classmethod
@@ -131,6 +168,8 @@ class JobRecord(BaseModel):
     source_job_id: Optional[str] = None
     canonical_url: str
     title: str
+    locations: list[str] = Field(default_factory=list)
+    qualifications: Optional[str] = None
     location: Optional[str] = None
     department: Optional[str] = None
     employment_type: Optional[str] = None
@@ -162,6 +201,10 @@ class CrawlResponse(BaseModel):
     verification_outcome: str | None = None
     verification_reason: str | None = None
     verification_reasons: list[str] = Field(default_factory=list)
+    blueprint_discovered: bool = False
+    blueprint_repaired: bool = False
+    discovery_attempts: int = 0
+    reconciled: bool = False
     continuation_queued: bool = False
     next_request: dict[str, Any] | None = None
     deduplicated: bool = False

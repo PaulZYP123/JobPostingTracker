@@ -128,7 +128,7 @@ def test_type_preferences_and_disabled_delivery(config):
                                   sub_repo=SubscriptionRepository(config), email_provider=None)
     users.update_user("u1", locations=[], target_employment_type=["Intern"])
     with db_connection(config) as conn:
-        conn.execute("UPDATE jobs SET unique_key='new-job'")
+        conn.execute("UPDATE jobs SET unique_key='new-job', posted_at=1700000101")
     assert service.select_eligible_jobs_for_user("u1") == []
     users.update_user("u1", target_employment_type=[])
     assert [j["unique_key"] for j in service.select_eligible_jobs_for_user("u1")] == ["new-job"]

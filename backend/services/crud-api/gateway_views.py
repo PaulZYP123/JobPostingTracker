@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hmac
+import secrets
 import time
 import uuid
 from typing import Any, Callable, Optional
@@ -14,6 +16,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from databases.db import db_connection
+from databases.write_receipts import execute_once
 from databases.subscriptions.repository import (
     CompanyInUseError,
     InvalidCompanySelection,
@@ -40,6 +43,8 @@ from gateway_auth import (
     resolve_actor_and_verify_csrf,
 )
 from redis_streams import (
+    AdapterStreamWorker,
+    compute_request_fingerprint,
     AdapterStreamTimeoutError,
     AdapterStreamUnavailableError,
     RedisStreamBridge,
@@ -422,6 +427,7 @@ def build_stream_operation_handler(
             if op == "discovery_create":
                 return discovery_workflow.submit_task(
                     user_id=actor_uid,
+                    operation_key=req.idempotency_key or req.request_id,
                     name=body.get("name") or body.get("company_name"),
                     url=body.get("url") or body.get("career_url") or body.get("candidate_url"),
                 )
@@ -436,7 +442,19 @@ def build_stream_operation_handler(
 
         return status.HTTP_400_BAD_REQUEST, {"detail": f"Unknown operation: {op}"}
 
-    return _handle
+    if stream_backend_name == "direct":
+        return _handle
+
+    def handle(req: StreamOperationRequest) -> tuple[int, Any]:
+        # Discovery already has its own durable operation and outbox.
+        key = AdapterStreamWorker._resolve_idempotency_key(req)
+        if key and req.operation.startswith(("users_", "companies_", "subscriptions_")):
+            repo = user_repo if req.operation.startswith("users_") else sub_repo
+            if repo.config.is_postgres:
+                return execute_once(repo.config, key, compute_request_fingerprint(req), _handle, req)
+        return _handle(req)
+
+    return handle
 
 
 class BaseGatewayAdapterView(APIView):
@@ -540,12 +558,28 @@ class BaseGatewayAdapterView(APIView):
         if err_resp is not None or actor is None:
             return err_resp  # type: ignore[return-value]
 
+        if operation not in ("health", "companies_list", "companies_get"):
+            if not actor.authenticated or not actor.user_id:
+                return Response({"detail": "Authentication required"}, status=401,
+                                headers={"X-Request-ID": req_id})
+            if not actor.is_staff and (
+                operation in ("users_create", "crawl_plan", "companies_create",
+                              "companies_update", "companies_delete")
+                or (path_params or {}).get("user_id", actor.user_id) != actor.user_id
+            ):
+                return Response({"detail": "Access denied"}, status=403,
+                                headers={"X-Request-ID": req_id})
+
         query_dict = {k: request.query_params.get(k, "") for k in request.query_params}
         body_data = (
             request.data
             if request.method.upper() in ("POST", "PATCH", "PUT")
             else None
         )
+        if (operation == "subscriptions_create" and not actor.is_staff
+                and isinstance(body_data, dict) and body_data.get("user_id", actor.user_id) != actor.user_id):
+            return Response({"detail": "Access denied"}, status=403,
+                            headers={"X-Request-ID": req_id})
         idem_key = (request.headers.get("X-Idempotency-Key") or "").strip() or None
 
         try:
@@ -633,6 +667,10 @@ class GatewayCSRFView(AuthView):
         return Response({"csrf_token": token, "nonce": browser_auth.digest(token)})
 
 
+PENDING_GOOGLE_LINK_KEY = "_pending_google_link"
+PENDING_GOOGLE_LINK_TTL_SECONDS = 600
+
+
 class GatewaySessionView(AuthView):
     def get(self, request: Request) -> Response:
         actor, error = self._authenticate_gateway_and_actor(request, browser_only=True)
@@ -648,25 +686,98 @@ class GatewaySessionView(AuthView):
             return Response({"detail": str(exc), "error_code": "csrf_failed"}, status=403)
 
         data = request.data if isinstance(request.data, dict) else {}
-        try:
-            user = authenticate(
-                request._request,
-                credential=data.get("credential"),
-                csrf=request.headers.get("X-CSRFToken"),
-                user_repo=self.user_repo,
-            )
-        except browser_auth.InvalidLogin:
-            user = None
-        except browser_auth.LoginUnavailable:
-            return Response({"detail": "Google sign-in is temporarily unavailable"}, status=503)
-        if user is None:
-            return Response({"detail": "Google sign-in rejected"}, status=403)
+        linked_existing = False
+
+        if data.get("cancel_link") is True:
+            request._request.session.pop(PENDING_GOOGLE_LINK_KEY, None)
+            request._request.session.flush()
+            return Response({"authenticated": False, "link_cancelled": True})
+
+        if data.get("confirm_link") is True:
+            pending = request._request.session.pop(PENDING_GOOGLE_LINK_KEY, None)
+            raw_token = data.get("link_token")
+            if (
+                not isinstance(pending, dict)
+                or not isinstance(raw_token, str)
+                or not raw_token
+                or int(pending.get("expires_at", 0)) <= int(time.time())
+                or not hmac.compare_digest(
+                    browser_auth.digest(raw_token),
+                    str(pending.get("token_hash", "")),
+                )
+            ):
+                request._request.session.flush()
+                return Response(
+                    {
+                        "detail": "Account linking confirmation is invalid or expired.",
+                        "error_code": "link_confirmation_invalid",
+                    },
+                    status=403,
+                )
+            try:
+                user = authenticate(
+                    request._request,
+                    confirmed_link=pending,
+                    user_repo=self.user_repo,
+                )
+            except browser_auth.InvalidLogin:
+                user = None
+            if user is None:
+                request._request.session.flush()
+                return Response(
+                    {
+                        "detail": "Account linking rejected.",
+                        "error_code": "link_confirmation_invalid",
+                    },
+                    status=403,
+                )
+            linked_existing = True
+        else:
+            try:
+                user = authenticate(
+                    request._request,
+                    credential=data.get("credential"),
+                    csrf=request.headers.get("X-CSRFToken"),
+                    user_repo=self.user_repo,
+                )
+            except browser_auth.AccountLinkConfirmationRequired as pending:
+                link_token = secrets.token_urlsafe(32)
+                request._request.session.flush()
+                request._request.session[PENDING_GOOGLE_LINK_KEY] = {
+                    "token_hash": browser_auth.digest(link_token),
+                    "subject": pending.subject,
+                    "user_id": pending.user_id,
+                    "email": pending.email,
+                    "expires_at": int(time.time()) + PENDING_GOOGLE_LINK_TTL_SECONDS,
+                }
+                request._request.session.modified = True
+                return Response(
+                    {
+                        "authenticated": False,
+                        "link_confirmation_required": True,
+                        "error_code": "account_link_confirmation_required",
+                        "detail": "An existing account with this email already exists. Confirm ownership to link your Google sign-in.",
+                        "email": pending.email,
+                        "link_token": link_token,
+                        "csrf_token": csrf_token(request),
+                    },
+                    status=409,
+                )
+            except browser_auth.InvalidLogin:
+                user = None
+            except browser_auth.LoginUnavailable:
+                return Response({"detail": "Google sign-in is temporarily unavailable"}, status=503)
+            if user is None:
+                return Response({"detail": "Google sign-in rejected"}, status=403)
 
         request._request.session.flush()
         login(request._request, user)
         request.user = user
         actor = browser_actor(request, self.user_repo)
-        return Response({**actor.to_dict(), "csrf_token": csrf_token(request)})
+        payload = {**actor.to_dict(), "csrf_token": csrf_token(request)}
+        if linked_existing:
+            payload["linked_existing_account"] = True
+        return Response(payload)
 
     def delete(self, request: Request) -> Response:
         _, error = self._authenticate_gateway_and_actor(request, browser_only=True)

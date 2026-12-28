@@ -175,7 +175,7 @@ def test_location_normalization_equivalents_and_distinct_regions(repos) -> None:
         )
 
     provider = _RecordingProvider()
-    notif = NotificationService(job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
+    notif = NotificationService(legacy_matching=True, job_repo=jobs, user_repo=users, sub_repo=subs, email_provider=provider)
 
     uk_res = notif.send_digest_for_user(user_id="usr_uk", digest_key="2026-12-14-01")
     assert {j.unique_key for j in uk_res.jobs} == {"lon-uk", "lon-eng"}

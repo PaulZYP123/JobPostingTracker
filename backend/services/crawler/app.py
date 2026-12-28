@@ -66,11 +66,19 @@ def _render_crawl_text(result: CrawlResponse) -> str:
 def create_app(
     mysql_config: Optional[MySQLConfig] = None,
     sub_config: Optional[MySQLConfig] = None,
+    *,
+    auto_discover_blueprints: Optional[bool] = None,
+    auto_reconcile: Optional[bool] = None,
 ) -> FastAPI:
     config = mysql_config or MySQLConfig.from_env()
     repository = JobRepository(config=config)
     sub_repo = SubscriptionRepository(config=sub_config) if sub_config is not None else None
-    crawler_service = CrawlerService(repository=repository, sub_repo=sub_repo)
+    crawler_service = CrawlerService(
+        repository=repository,
+        sub_repo=sub_repo,
+        auto_discover_blueprints=auto_discover_blueprints,
+        auto_reconcile=auto_reconcile,
+    )
 
     app = FastAPI(
         title="JobPostingTracker Crawler Service (V2 Step 1)",

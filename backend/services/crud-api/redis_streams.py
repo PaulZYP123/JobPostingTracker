@@ -257,6 +257,7 @@ class RedisStreamTransport:
             idempotency_prefix or f"{self.request_stream}:idem"
         )
         self.maxlen = int(os.getenv("REDIS_STREAM_MAXLEN", str(maxlen)))
+        self._claim_cursor = "0-0"
         self._client = redis.Redis.from_url(
             self.redis_url,
             decode_responses=True,
@@ -264,6 +265,10 @@ class RedisStreamTransport:
             socket_timeout=35,
         )
         self._ensure_group()
+
+    @property
+    def client(self):
+        return self._client
 
     def _ensure_group(self) -> None:
         try:
@@ -370,10 +375,12 @@ class RedisStreamTransport:
             self.consumer_group,
             consumer_name,
             min_idle_time=min_idle_ms,
-            start_id="0-0",
+            start_id=self._claim_cursor,
             count=count,
         )
-        # redis-py returns (next_start_id, messages, deleted_ids) on Redis 7
+        # XAUTOCLAIM scans at most count * 10 entries. Continue past recent
+        # entries so a stalled write deeper in the pending list is reachable.
+        self._claim_cursor = result[0]
         messages = result[1] if isinstance(result, (list, tuple)) and len(result) >= 2 else []
         reclaimed: list[tuple[str, StreamOperationRequest]] = []
         for entry_id, fields in messages:
@@ -679,7 +686,7 @@ class AdapterStreamWorker:
                     )
                     for entry_id, req in reclaimed:
                         fut: Future[None] = self._executor.submit(
-                            self._process_one, entry_id, req
+                            self._process_one, entry_id, req, reclaimed=True
                         )
                         del fut
                 except Exception as exc:
@@ -700,7 +707,8 @@ class AdapterStreamWorker:
                 fut = self._executor.submit(self._process_one, entry_id, req)
                 del fut
 
-    def _resolve_idempotency_key(self, req: StreamOperationRequest) -> Optional[str]:
+    @staticmethod
+    def _resolve_idempotency_key(req: StreamOperationRequest) -> Optional[str]:
         if req.method.upper() not in ("POST", "PATCH", "PUT", "DELETE"):
             return None
         actor_scope = (
@@ -714,7 +722,7 @@ class AdapterStreamWorker:
         # after a consumer crash never duplicates write side effects.
         return f"stream:{req.request_id}"
 
-    def _process_one(self, entry_id: str, req: StreamOperationRequest) -> None:
+    def _process_one(self, entry_id: str, req: StreamOperationRequest, *, reclaimed: bool = False) -> None:
         idem_key = self._resolve_idempotency_key(req)
         fingerprint = compute_request_fingerprint(req) if idem_key else ""
         extra_headers: dict[str, str] = {}
@@ -723,6 +731,10 @@ class AdapterStreamWorker:
             if idem_key:
                 claim = self.transport.claim_idempotency(idem_key, fingerprint)
                 if claim.state == "in_progress":
+                    if reclaimed:
+                        # Never acknowledge a crashed consumer's only copy before
+                        # its Redis lease expires. The next claim can recover it.
+                        return
                     # Brief wait for concurrent identical write so callers receive a seamless replay
                     wait_until = time.monotonic() + self.inflight_wait_seconds
                     while claim.state == "in_progress" and time.monotonic() < wait_until:

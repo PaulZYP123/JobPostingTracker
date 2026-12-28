@@ -1,0 +1,60 @@
+@use "@angular/material" as mat;
+
+@include mat.core();
+
+$jpt-theme: mat.define-theme(
+  (
+    color: (
+      theme-type: light,
+      primary: mat.$azure-palette,
+      tertiary: mat.$blue-palette,
+    ),
+    typography: (
+      brand-family: "Inter, system-ui, -apple-system, sans-serif",
+      plain-family: "Inter, system-ui, -apple-system, sans-serif",
+    ),
+    density: (
+      scale: 0,
+    ),
+  )
+);
+
+html {
+  @include mat.all-component-themes($jpt-theme);
+}
+
+:root {
+  --jpt-primary: #155be3;
+  --jpt-primary-soft: #eaf3ff;
+  --jpt-ink: #142342;
+  --jpt-muted: #51627d;
+  --jpt-surface: #ffffff;
+  --jpt-bg: #f7f9fd;
+  --jpt-border: #dfe5ee;
+  --jpt-success-bg: #eaf9f3;
+  --jpt-success-ink: #087656;
+  --jpt-danger-bg: #fff1ef;
+  --jpt-danger-ink: #b43624;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  background: var(--jpt-bg);
+  color: var(--jpt-ink);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.jpt-container {
+  width: min(1180px, 92%);
+  margin: 0 auto;
+}
+
+a {
+  color: var(--jpt-primary);
+}

@@ -14,7 +14,10 @@ class DigestJobItem(BaseModel):
     unique_key: str
     title: str
     location: Optional[str] = None
+    locations: list[str] = Field(default_factory=list)
+    qualifications: Optional[str] = None
     department: Optional[str] = None
+    employment_type: Optional[str] = None
     posted_at: Optional[int] = None
     first_seen_at: int
     canonical_url: str

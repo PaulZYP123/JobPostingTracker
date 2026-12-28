@@ -1,10 +1,14 @@
 # Crawler Service
 
-Scheduled crawls use every active Career Site record in the `companies` table, including sites with no active subscriptions. The worker checks the supplied URL, redirects and page links for Greenhouse, Lever, Ashby, SmartRecruiters and Workday boards. Unsupported sites return a partial result. Manual crawls can also use JSON-LD, HTML and optional LLM extraction.
+## V6 PostgreSQL crawls
 
-Scheduled runs compare distinct normalized posting URLs with all jobs for that company, including inactive ones. A known URL refreshes the observation time and reactivates the job without extraction. Manual crawls still refresh changed content. Both paths save raw snapshots for extraction retries.
+Scheduled crawls use the career-site catalog. The worker claims the company lease, reads the inventory baseline and site metadata, validates the URL and runs or discovers a blueprint. A continuation resumes the pinned version. Workers release their own lease on exit, including unexpected failures.
 
-Only a successful, uncapped, complete crawl can deactivate missing jobs. An explicit empty board can retire all the company's active jobs. Failed pages and extraction errors preserve previous jobs while allowing valid new listings to be saved.
+Only verified reconciliation writes inventory. A complete crawl may deactivate missing jobs. Partial coverage preserves unseen jobs. Confirmed empty and invalid results preserve the inventory. When discovery is disabled and there is no active blueprint, the crawl fails without writing jobs.
+
+Scheduled partial crawls caused by failed pages, duplicate pages or repeated requests and cursors restart at page one up to twice. The retry budget follows continuations. A feed without proven coverage, a configured page limit or a human review flag does not by itself trigger a retry.
+
+For manual PostgreSQL requests, set `discover_blueprint` and `reconcile` to true to discover rules and apply verified results. Without reconciliation the worker stages results only. The notification service's manual pipeline requests both. PostgreSQL jobs retain the full `locations` array and optional `qualifications` text alongside the legacy display field.
 
 ## Workday
 
@@ -12,7 +16,7 @@ Supply a public board URL such as `https://acme.wd5.myworkdayjobs.com/en-US/Exte
 
 Run the fixture suite without a database or network connection using `python -m pytest services/crawler/tests/test_workday.py`.
 
-## Environment Variables (`.env`)
+## Legacy MySQL environment variables
 
 ```env
 MYSQL_HOST=127.0.0.1
@@ -34,12 +38,12 @@ uvicorn services.crawler.app:app --host 0.0.0.0 --port 8000
 
 ## Example Requests
 
-Crawl a company career board:
+Crawl a company career board on PostgreSQL:
 
 ```bash
 curl -X POST http://localhost:8000/crawl \
   -H "Content-Type: application/json" \
-  -d '{"company_name": "Stripe", "website": "https://boards.greenhouse.io/stripe"}'
+  -d '{"company_name": "Stripe", "discover_blueprint": true, "reconcile": true, "website": "https://boards.greenhouse.io/stripe"}'
 ```
 
 Query stored jobs:
@@ -48,7 +52,7 @@ Query stored jobs:
 curl "http://localhost:8000/jobs?company_id=stripe&active_only=true&limit=20"
 ```
 
-Retry failed extractions from preserved snapshots (no re-download):
+For legacy MySQL only, retry failed extractions from preserved snapshots:
 
 ```bash
 curl -X POST http://localhost:8000/extractions/retry \

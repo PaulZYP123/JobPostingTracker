@@ -272,6 +272,17 @@ export function createBackend(
         throw Error("Google sign-in failed.");
       actor = loggedIn;
     },
+    async alerts(enabled) {
+      const uid = await session();
+      const path = "/users/" + encodeURIComponent(uid);
+      type Profile = { notification_turned_on: boolean };
+      const profile = enabled === undefined
+        ? await request<Profile>(path)
+        : await write<Profile>(path, "PATCH", { notification_turned_on: enabled });
+      if (typeof profile.notification_turned_on !== "boolean")
+        throw Error("Email alert settings are unavailable.");
+      return profile.notification_turned_on;
+    },
     async logout() {
       await write("/auth/session", "DELETE");
       actor = null;

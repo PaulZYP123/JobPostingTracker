@@ -10,7 +10,8 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 
 import httpx
 
-from services.site_access import SiteAccessError
+from services.site_access import SiteAccessError, UnsafeDestination
+from .utils import normalize_url_key
 from .blueprints import Blueprint, PaginationConfig, execute, fetch_page_request
 
 DEFAULT_CHECKPOINT_PREFIX = "jobalerts:crawl:checkpoint:"
@@ -122,6 +123,17 @@ class PaginationBatchResult:
     checkpoint_payload: Optional[dict[str, Any]] = None
     needs_human_review: bool = False
     error_message: Optional[str] = None
+
+    def apply_cap(self, maximum: Optional[int], prior_count: int = 0, already_capped: bool = False) -> bool:
+        """Apply a run-wide budget, retaining truncation across Redis and SQL handoffs."""
+        capped = already_capped
+        if maximum is not None:
+            remaining = max(0, maximum - prior_count)
+            capped |= len(self.batch_jobs) > remaining
+            del self.batch_jobs[remaining:]
+        if capped and self.next_request is not None:
+            self.next_request["capped"] = True
+        return capped
 
 
 def _set_query_param(url: str, param: str, value: Any) -> str:
@@ -271,6 +283,7 @@ def _discover_pagination(
     seen_ids: set[str],
     seen_urls: set[str],
     client: httpx.Client,
+    prefetched_responses: Optional[dict[str, httpx.Response]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]], list[dict[str, Any]]]:
     """Probe up to 3 candidate paging parameters and verify page 2 yields new job IDs."""
     opaque_cursor = paging_controls.get("next")
@@ -283,7 +296,22 @@ def _discover_pagination(
             candidates.append((cfg, req))
     else:
         step = max(1, page1_count)
-        candidates = [
+        existing_qs = dict(parse_qsl(urlsplit(base_url).query, keep_blank_values=True))
+        candidates = []
+        if "start" in existing_qs and existing_qs["start"].isdecimal():
+            start_val = int(existing_qs["start"])
+            candidates.append(
+                (
+                    PaginationConfig(mode="offset", param="start", start=start_val, step=step).model_dump(mode="json"),
+                    {
+                        "method": "GET",
+                        "url": _set_query_param(base_url, "start", start_val + step),
+                        "mode": "offset",
+                        "offset": start_val + step,
+                    },
+                )
+            )
+        candidates.extend([
             (
                 PaginationConfig(mode="page", param="page", start=1, step=1).model_dump(mode="json"),
                 {"method": "GET", "url": _set_query_param(base_url, "page", 2), "mode": "page", "page": 2},
@@ -296,11 +324,13 @@ def _discover_pagination(
                 PaginationConfig(mode="page", param="p", start=1, step=1).model_dump(mode="json"),
                 {"method": "GET", "url": _set_query_param(base_url, "p", 2), "mode": "page", "page": 2},
             ),
-        ]
+        ])
 
     for cfg, req in candidates[:DISCOVERY_MAX_RETRIES]:
         try:
-            page_out = fetch_page_request(rule, req, client, site_url=site_url)
+            page_out = fetch_page_request(
+                rule, req, client, site_url=site_url, prefetched_responses=prefetched_responses
+            )
         except (SiteAccessError, httpx.HTTPError, ValueError, KeyError, TypeError):
             continue
         probe_ids = set(seen_ids)
@@ -327,6 +357,8 @@ def run_paginated_batch(
     prior_staged_jobs: Optional[list[dict[str, Any]]] = None,
     batch_page_limit: int = 10,
     discover_pagination: bool = False,
+    initial_response: Optional[httpx.Response] = None,
+    prefetched_responses: Optional[dict[str, httpx.Response]] = None,
 ) -> PaginationBatchResult:
     """Execute one bounded pagination batch, producing either a checkpoint or terminal stop reason."""
     limit = max(1, int(batch_page_limit))
@@ -337,6 +369,35 @@ def run_paginated_batch(
     batch_jobs: list[dict[str, Any]] = []
     discovered_rule: Optional[dict[str, Any]] = None
 
+    # Compare raw rows before pagination removes duplicate IDs or URLs.
+    by_url = {}
+    by_id = {}
+
+    def inspect_rows(rows):
+        for row in rows:
+            url = normalize_url_key(row["canonical_url"]) or row["canonical_url"]
+            jid = row.get("source_job_id")
+            previous = by_url.setdefault(url, row)
+            if jid is not None and by_id.setdefault(str(jid), url) != url:
+                return f"conflicting_duplicate_data: ID {jid} has multiple URLs"
+            for key in ("title", "source_job_id", "location", "employment_type", "department", "posted_at", "description_snippet"):
+                old, new = previous.get(key), row.get(key)
+                if old and new and " ".join(str(old).split()) != " ".join(str(new).split()):
+                    return f"conflicting_duplicate_data: {url} differs in {key}"
+        return None
+
+    def inspect_page(page):
+        nonlocal reported_total
+        total = page["reported_total"]
+        if reported_total is None:
+            reported_total = total
+        elif total is not None and reported_total != total:
+            evidence["conflict"] = f"conflicting_total: {reported_total} vs {total}"
+        conflict = inspect_rows(page["staged_jobs"])
+        if conflict:
+            evidence["conflict"] = conflict
+
+    inspect_rows(prior_staged_jobs or [])
     for job in prior_staged_jobs or []:
         if job.get("canonical_url"):
             seen_urls.add(job["canonical_url"])
@@ -344,12 +405,17 @@ def run_paginated_batch(
             seen_ids.add(str(job["source_job_id"]))
 
     if batch_number == 0:
-        first = execute(rule, website, client)
+        first = execute(
+            rule, website, client,
+            initial_response=initial_response,
+            prefetched_responses=prefetched_responses,
+        )
         evidence = dict(first["source_evidence"])
         base_url = evidence["url"]
         last_url = base_url
         site_url = evidence.get("site_url", website)
         reported_total = first["reported_total"]
+        inspect_page(first)
         controls = dict(first["paging_controls"])
         board_info = (
             {"provider": evidence["provider"], "board": evidence["board"], "board_extra": evidence.get("board_extra") or {}}
@@ -381,44 +447,57 @@ def run_paginated_batch(
                 stop_reason="exhausted",
             )
     else:
-        # Enforce blueprint host scope on every continuation request and redirect
-        client.event_hooks["request"].append(lambda request: rule.scoped(str(request.url)))
-        # Resume continuation from Redis checkpoint (or fallback to PostgreSQL durable checkpoint + staged jobs)
-        state = redis_checkpoint if (
-            redis_checkpoint
-            and redis_checkpoint.get("blueprint_version") == blueprint_version
-            and redis_checkpoint.get("batch_number") == batch_number
-        ) else None
-        if state:
-            seen_ids.update(str(i) for i in state.get("seen_ids") or [])
-            seen_urls.update(state.get("seen_urls") or [])
-            visited_requests = list(state.get("visited_requests") or [])
-            visited_cursors = list(state.get("visited_cursors") or [])
-            total_pages = int(state.get("pages_fetched") or 0)
-            reported_total = state.get("reported_total")
-            discovered_rule = state.get("discovered_rule")
-            active_paging = state.get("active_paging")
-            base_url = state.get("base_url") or website
-            site_url = state.get("site_url") or website
-            board_info = state.get("board_info")
-            resume_req = expected_checkpoint or state.get("next_request")
-        else:
-            resume_req = expected_checkpoint
-            total_pages = int((resume_req or {}).get("pages_fetched") or batch_number)
-            reported_total = (resume_req or {}).get("reported_total")
-            active_paging = (
-                rule.pagination.model_dump(mode="json")
-                if rule.pagination and rule.pagination.mode != "discover"
-                else None
+        # Rebuild visited requests from page one if Redis lost this batch.
+        state = redis_checkpoint or {}
+        expected = expected_checkpoint or {}
+        if (state.get("run_id") != run_id or state.get("company_id") != company_id
+                or state.get("blueprint_version") != blueprint_version
+                or state.get("batch_number") != batch_number
+                or state.get("pages_fetched") != expected.get("pages_fetched")
+                or state.get("next_request") != expected
+                or (not expected.get("capped") and (
+                    set(state.get("seen_urls", [])) != seen_urls
+                    or set(state.get("seen_ids", [])) != seen_ids))):
+            pages = expected.get("pages_fetched")
+            if not isinstance(pages, int) or not 0 < pages < rule.max_pages:
+                raise ValueError("Missing or invalid durable pagination boundary")
+            replay = run_paginated_batch(
+                rule=rule, website=website, client=client, run_id=run_id,
+                company_id=company_id, blueprint_version=blueprint_version,
+                batch_page_limit=pages, discover_pagination=discover_pagination,
+                prefetched_responses=prefetched_responses,
             )
-            base_url = (resume_req or {}).get("base_url") or website
-            site_url = website
-            board_info = (
-                {"provider": resume_req["provider"], "board": resume_req["board"], "board_extra": resume_req.get("board_extra") or {}}
-                if resume_req and resume_req.get("provider")
-                else None
-            )
+            state = replay.checkpoint_payload or {}
+            replay_rows = replay.batch_jobs
+            if expected.get("capped"):
+                replay_rows = replay_rows[:len(prior_staged_jobs or [])]
 
+            def identities(rows):
+                return {(row["canonical_url"], row.get("source_job_id")) for row in rows}
+
+            if (not state or state["pages_fetched"] != pages
+                    or any(expected.get(k) != v for k, v in state["next_request"].items())
+                    or state.get("reported_total") != expected.get("reported_total")
+                    or identities(replay_rows) != identities(prior_staged_jobs or [])
+                    or inspect_rows(replay_rows)):
+                return PaginationBatchResult(
+                    source_evidence={"conflict": "Checkpoint replay could not verify prior pages"},
+                    stop_reason="conflicting_data", pages_fetched=replay.pages_fetched,
+                    total_pages_fetched=replay.total_pages_fetched,
+                    needs_human_review=replay.needs_human_review,
+                )
+        seen_ids.update(str(i) for i in state.get("seen_ids") or [])
+        seen_urls.update(state.get("seen_urls") or [])
+        visited_requests = list(state.get("visited_requests") or [])
+        visited_cursors = list(state.get("visited_cursors") or [])
+        total_pages = int(state.get("pages_fetched") or 0)
+        reported_total = state.get("reported_total")
+        discovered_rule = state.get("discovered_rule")
+        active_paging = state.get("active_paging")
+        base_url = state.get("base_url") or website
+        site_url = state.get("site_url") or website
+        board_info = state.get("board_info")
+        resume_req = expected_checkpoint or state.get("next_request")
         if not resume_req or not resume_req.get("url"):
             raise ValueError("Missing continuation request checkpoint")
         if active_paging is None and resume_req.get("mode"):
@@ -466,7 +545,9 @@ def run_paginated_batch(
         visited_requests.append(fp)
 
         try:
-            page_out = fetch_page_request(rule, resume_req, client, site_url=site_url)
+            page_out = fetch_page_request(
+                rule, resume_req, client, site_url=site_url, prefetched_responses=prefetched_responses
+            )
         except (SiteAccessError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             evidence["pagination"] = {
                 "stop_reason": "failed_fetch", "pages_fetched": total_pages,
@@ -476,14 +557,14 @@ def run_paginated_batch(
                 batch_jobs=[], source_evidence=evidence, reported_total=reported_total,
                 paging_controls={}, pages_fetched=0, total_pages_fetched=total_pages,
                 stop_reason="failed_fetch", error_message=str(exc),
+                needs_human_review=isinstance(exc, UnsafeDestination),
             )
 
         batch_pages = 1
         total_pages += 1
         last_url = page_out["source_evidence"].get("url") or resume_req["url"]
         controls = dict(page_out["paging_controls"])
-        if reported_total is None and page_out["reported_total"] is not None:
-            reported_total = page_out["reported_total"]
+        inspect_page(page_out)
         last_req = resume_req
         last_page_count = len(page_out["staged_jobs"])
         if last_page_count == 0:
@@ -518,6 +599,9 @@ def run_paginated_batch(
     checkpoint_payload: Optional[dict[str, Any]] = None
 
     while True:
+        if evidence.get("conflict"):
+            stop_reason = "conflicting_data"
+            break
         # Missing paging rule discovery when more pages are indicated
         if active_paging is None:
             opaque_cursor = controls.get("next")
@@ -538,6 +622,7 @@ def run_paginated_batch(
                 rule=rule, base_url=base_url, site_url=site_url,
                 page1_count=last_page_count, paging_controls=controls,
                 seen_ids=seen_ids, seen_urls=seen_urls, client=client,
+                prefetched_responses=prefetched_responses,
             )
             if cfg is None or disc_req is None or disc_out is None:
                 stop_reason = "pagination_discovery_failed"
@@ -556,8 +641,7 @@ def run_paginated_batch(
             last_url = disc_out["source_evidence"].get("url") or disc_req["url"]
             last_page_count = len(disc_out["staged_jobs"])
             controls = dict(disc_out["paging_controls"])
-            if reported_total is None and disc_out["reported_total"] is not None:
-                reported_total = disc_out["reported_total"]
+            inspect_page(disc_out)
             continue
 
         # Compute next request using the active paging rule
@@ -576,6 +660,13 @@ def run_paginated_batch(
         if stop_override is not None or candidate_req is None:
             stop_reason = stop_override or "exhausted"
             error_message = err
+            if (
+                stop_reason == "exhausted"
+                and active_paging.get("mode") in ("offset", "page")
+                and reported_total is not None
+                and len(seen_urls) >= reported_total
+            ):
+                controls.pop("next", None)
             break
 
         # Detect repeated cursor or repeated request BEFORE fetching
@@ -634,9 +725,12 @@ def run_paginated_batch(
             visited_cursors.append(str(cursor_val))
         visited_requests.append(fp)
         try:
-            page_out = fetch_page_request(rule, candidate_req, client, site_url=site_url)
+            page_out = fetch_page_request(
+                rule, candidate_req, client, site_url=site_url, prefetched_responses=prefetched_responses
+            )
         except (SiteAccessError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             stop_reason = "failed_fetch"
+            needs_human_review = isinstance(exc, UnsafeDestination)
             error_message = str(exc)
             break
 
@@ -646,8 +740,7 @@ def run_paginated_batch(
         last_url = page_out["source_evidence"].get("url") or candidate_req["url"]
         last_page_count = len(page_out["staged_jobs"])
         controls = dict(page_out["paging_controls"])
-        if reported_total is None and page_out["reported_total"] is not None:
-            reported_total = page_out["reported_total"]
+        inspect_page(page_out)
 
         if last_page_count == 0:
             stop_reason = (

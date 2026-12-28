@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import uuid
 from contextlib import contextmanager, nullcontext
 from datetime import datetime
@@ -35,7 +36,8 @@ class UserRepository:
             postgres_database_env_var="POSTGRES_USERS_DATABASE",
             default_database="jobalerts_users",
         )
-        self._init_schema()
+        if os.getenv("CRUD_SCHEMA_MANAGED") != "1" and os.getenv("SCHEMA_MANAGED") != "1":
+            self._init_schema()
 
     @contextmanager
     def _connect(self) -> Iterator[Any]:
@@ -103,6 +105,8 @@ class UserRepository:
         """Delete all rows (intended for isolated test databases)."""
         with self._connect() as conn:
             with conn.cursor() as cur:
+                if self.config.is_postgres:
+                    cur.execute("DELETE FROM stream_write_receipts")
                 cur.execute("DELETE FROM auth_google_logins")
                 cur.execute("DELETE FROM auth_google_identities")
                 cur.execute("DELETE FROM notification_digest_jobs")
@@ -457,6 +461,16 @@ class UserRepository:
                     return None
                 return self._attach_digest_jobs(cur, row)
 
+    def reserve_smtp_delivery(self, digest_id: str) -> bool:
+        """SMTP has no idempotency key. Block concurrent sends and blind retries."""
+        with self._connect() as conn, conn.cursor() as cur:
+            cur.execute(
+                """UPDATE notification_digests SET status='ambiguous',
+                   error_message='SMTP delivery started, awaiting confirmation'
+                   WHERE id=%s AND status IN ('pending','failed')""", (digest_id,),
+            )
+            return cur.rowcount == 1
+
     def mark_digest_sent(
         self,
         *,
@@ -474,17 +488,18 @@ class UserRepository:
                         provider_message_id = COALESCE(%s, provider_message_id),
                         error_message = NULL,
                         sent_at = %s
-                    WHERE id = %s
+                    WHERE id = %s AND status <> 'sent'
                     """,
                     (provider_message_id, ts, digest_id),
                 )
+                transitioned = cur.rowcount == 1
                 cur.execute("SELECT * FROM notification_digests WHERE id = %s", (digest_id,))
                 row = cur.fetchone()
-                if row is not None:
+                if transitioned and row is not None:
                     cur.execute(
                         """
                         UPDATE users
-                        SET last_notified_at = %s, updated_at = %s
+                        SET last_notified_at = GREATEST(COALESCE(last_notified_at, 0), %s), updated_at = %s
                         WHERE id = %s
                         """,
                         (ts, ts, row["user_id"]),
@@ -504,7 +519,7 @@ class UserRepository:
                     UPDATE notification_digests
                     SET status = 'failed',
                         error_message = %s
-                    WHERE id = %s
+                    WHERE id = %s AND status <> 'sent'
                     """,
                     (error_message[:2000], digest_id),
                 )
@@ -515,6 +530,7 @@ class UserRepository:
     def mark_digest_ambiguous(
         self,
         *,
+        accepted_at: Optional[int] = None,
         digest_id: str,
         error_message: str,
         provider_message_id: Optional[str] = None,
@@ -524,12 +540,12 @@ class UserRepository:
                 cur.execute(
                     """
                     UPDATE notification_digests
-                    SET status = 'ambiguous',
+                    SET status = 'ambiguous', sent_at = COALESCE(sent_at, %s),
                         provider_message_id = COALESCE(%s, provider_message_id),
                         error_message = %s
-                    WHERE id = %s
+                    WHERE id = %s AND status <> 'sent'
                     """,
-                    (provider_message_id, error_message[:2000], digest_id),
+                    (accepted_at, provider_message_id, error_message[:2000], digest_id),
                 )
                 cur.execute("SELECT * FROM notification_digests WHERE id = %s", (digest_id,))
                 row = cur.fetchone()

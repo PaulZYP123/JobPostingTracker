@@ -17,6 +17,27 @@ x-google-backend:
   deadline: 30.0
 
 paths:
+  /api/v1/unsubscribe:
+    get:
+      operationId: confirmUnsubscribe
+      produces: [text/html]
+      parameters:
+        - {name: token, in: query, required: true, type: string}
+      responses:
+        "200": {description: Confirmation form}
+        "400": {description: Invalid or expired link}
+    post:
+      operationId: unsubscribeAlerts
+      consumes: [application/x-www-form-urlencoded]
+      produces: [text/html]
+      parameters:
+        - {name: token, in: formData, required: true, type: string}
+        - {name: csrfmiddlewaretoken, in: formData, required: true, type: string}
+      responses:
+        "200": {description: Alerts disabled}
+        "400": {description: Invalid or expired link}
+        "403": {description: CSRF verification failed}
+
   /health:
     get:
       operationId: getHealthRoot
@@ -325,6 +346,15 @@ paths:
               credential:
                 type: string
                 description: Google Identity Services ID token bound to the CSRF nonce
+              confirm_link:
+                type: boolean
+                description: Confirm linking a verified Google sign-in to an existing unlinked account
+              link_token:
+                type: string
+                description: Single-use confirmation token issued by the 409 link challenge
+              cancel_link:
+                type: boolean
+                description: Cancel a pending existing-account link challenge
         - name: X-CSRFToken
           in: header
           type: string
@@ -332,6 +362,8 @@ paths:
       responses:
         "403":
           description: Invalid login or CSRF verification failed
+        "409":
+          description: Existing unlinked account requires explicit owner confirmation before linking
         "503":
           description: Google verification unavailable
         "200":
@@ -686,6 +718,10 @@ definitions:
         maxItems: 500
         items:
           type: string
+      notification_turned_on:
+        type: boolean
+      target_employment_type:
+        $ref: "#/definitions/StringList"
       target_titles:
         $ref: "#/definitions/StringList"
       locations:

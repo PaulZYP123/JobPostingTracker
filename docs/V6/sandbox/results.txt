@@ -1,0 +1,32 @@
+PASS Mozilla unique mapped IDs 129
+PASS Mozilla total COMPLETE
+PASS Duplicate replay COMPLETE
+PASS Missing title INVALID
+PASS Wrong board INVALID
+PASS Contradictory empty INVALID
+PASS Conflicting total INVALID
+PASS Unexplained drop INVALID
+PASS Conflicting titles INVALID
+PASS Python HTML and RSS counts (17, 20)
+PASS RSS-only IDs ['8135', '8136', '8139']
+PASS Recent feed PARTIAL
+PASS HTML without independent coverage evidence PARTIAL
+PASS 37signals CONFIRMED_EMPTY
+PASS Spotify loading shell True
+PASS Spotify before rendering INVALID
+PASS Lever bare array INVALID
+PASS Resume page https://www.arbeitnow.com/api/job-board-api?page=2
+PASS Resume page https://www.arbeitnow.com/api/job-board-api?page=3
+PASS Uninterrupted vs restored IDs True
+PASS Unique after replay 900
+PASS Arbeitnow single-host scope INVALID
+PASS Arbeitnow page 4 still pending PARTIAL
+PASS PARTIAL inventory and baseline True
+PASS PARTIAL replay True
+PASS INVALID inventory and baseline True
+PASS INVALID replay True
+PASS CONFIRMED_EMPTY inventory and baseline True
+PASS CONFIRMED_EMPTY replay True
+PASS COMPLETE inventory and baseline True
+PASS COMPLETE replay True
+FAIL stale continuation must preserve checkpoint https://www.arbeitnow.com/api/job-board-api?page=4 -> https://www.arbeitnow.com/api/job-board-api?page=3

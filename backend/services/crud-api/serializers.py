@@ -69,6 +69,8 @@ class UserPreferencesSerializer(serializers.Serializer):
         child=serializers.RegexField(SLUG_RE, max_length=120), max_length=500, required=False
     )
     target_titles = PreferenceListField(required=False)
+    target_employment_type = PreferenceListField(required=False)
+    notification_turned_on = serializers.BooleanField(required=False)
     locations = PreferenceListField(required=False)
 
     def to_internal_value(self, data: Any) -> dict[str, Any]:
@@ -165,6 +167,8 @@ class UserOutSerializer(serializers.Serializer):
     is_active = serializers.BooleanField()
     followed_company_ids = serializers.ListField(child=serializers.CharField())
     target_titles = PreferenceListField()
+    target_employment_type = PreferenceListField()
+    notification_turned_on = serializers.BooleanField()
     locations = PreferenceListField()
     last_notified_at = serializers.IntegerField(allow_null=True, default=None)
     created_at = serializers.IntegerField()

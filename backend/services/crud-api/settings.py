@@ -88,6 +88,11 @@ DATABASES = {
     },
 }
 
+if os.getenv("CRUD_POOL_SIZE"):
+    DATABASES["default"]["OPTIONS"]["pool"] = {
+        "min_size": 0, "max_size": int(os.environ["CRUD_POOL_SIZE"]), "timeout": 5,
+    }
+
 AUTHENTICATION_BACKENDS = [
     "auth_backends.GoogleBackend",
     "django.contrib.auth.backends.ModelBackend",

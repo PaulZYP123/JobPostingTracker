@@ -1,0 +1,18 @@
+# V6 staging release
+
+Run the scripts from this directory against a staging project. They use the active gcloud credentials. The release leaves the existing gateway spec, production queues and VM processes in place. No deployment is triggered by a test run.
+
+## Prerequisites
+
+- Export `PROJECT` and `REGION` (for example `us-central1`). Enable Artifact Registry, Cloud Build, Cloud Run, Cloud SQL Admin, Compute, IAM, Secret Manager, API Gateway, Service Management, Service Control, Cloud Tasks and Cloud Scheduler. The release principal needs permission to provision the named resources and act as the staging identities. Allow the build identity to push to the staging repository.
+- Run `./provision.sh` once. It creates the immutable repository, staging API, queue, service identities and secret containers with scoped access. Supply secret versions through Secret Manager before deploying. Use separate random Django and unsubscribe keys. Share the unsubscribe key with the staging sender. The Redis secret must be a private connection URL reachable from the selected subnet.
+- Export `SQL_INSTANCE` as the existing Cloud SQL connection name, `NETWORK` and `SUBNET` for Direct VPC egress, `ORIGIN` as the HTTPS dashboard origin without a trailing slash and `GOOGLE_CLIENT_ID` for that origin. Use a Cloud SQL instance reachable via the mounted Cloud SQL socket. Provide isolated databases `v6_staging_users` and `v6_staging_sites` owned by `v6_staging_migrate`. Grant `v6_staging_app` CONNECT, schema USAGE and default privileges for table DML and sequence usage on objects created by the migration role. Store their passwords in `v6-staging-migrate-db` and `v6-staging-db`. Do not point the roles at production data.
+
+## Release and rollback
+
+1. Set `VERSION` to a unique lowercase release identifier such as a short commit SHA. Run `./build.sh`. It uploads an allowlist of runtime files. Export the resulting fully qualified digest as `IMAGE`. Record the prior image digest, service revisions, secret versions and gateway config.
+2. Run `./deploy.sh`. The migration job runs before the services. The deployment uses the same image with separate entry points. Django and discovery scale from zero. One private consumer keeps CPU allocated during idle periods. The scheduler invokes only the sweep service hourly. Only the queue identity invokes discovery. The gateway uses Django's root URL as its audience and appends paths under `/gateway`.
+3. Each process opens at most four pooled connections per repository database and four for Django sessions. The seven-instance steady-state ceiling gives a conservative upper bound of 84 connections before migration, rollout overlap and administrative headroom. Check Cloud SQL capacity before deployment. Discovery concurrency is one because an operation holds a PostgreSQL lock while verifying a site.
+4. Follow the [manual checks](../../../test/V6/09/ManualTest/README.md). Keep the old gateway active until these checks pass. For rollback, restore the prior gateway config and service revisions together, including the consumer. Keep the additive operation table and queued tasks. Avoid running consumers from incompatible releases on the same streams.
+
+The API and consumer use separate staging request and response streams. An operation row records the original input and pending state before submission. Retries use an actor-scoped ID and a stable task name. The sweep retries unsent rows, and worker redelivery resumes interrupted processing or skips terminal states. Monitor queue age, failed submissions and stale processing rows. Exhausted delivery retries require operator review.

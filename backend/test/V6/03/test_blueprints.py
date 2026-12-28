@@ -252,3 +252,54 @@ def test_render_supports_root_url_without_trailing_slash(run):
                        url="https://example.org")
     assert result.status == "partial", result.error_message
     assert result.staged_jobs[0]["source_job_id"] == "42"
+
+
+def test_render_allows_scoped_json_post_xhr_and_blocks_off_scope_post(run):
+    source = (
+        '<div id="root"></div><script>'
+        'fetch("https://other.org/graphql",{method:"POST",headers:{"Content-Type":"application/json"},body:"{}"}).catch(()=>{});'
+        'fetch("/api/graphql",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({q:"jobs"})})'
+        '.then(r=>r.json()).then(d=>{document.getElementById("root").innerHTML='
+        '`<article class="job" data-id="${d.id}"><b>${d.title}</b><a href="${d.url}">Go</a></article>`;});'
+        '</script>'
+    )
+    result, _, wire = run(
+        {**HTML, "render": True},
+        httpx.Response(200, text=source),
+        httpx.Response(200, json={"id": "88", "title": "GraphQL Engineer", "url": "/jobs/88"}),
+    )
+    assert result.status == "partial", result.error_message
+    assert [(c.args[0].method, c.args[0].url.path) for c in wire.call_args_list] == [
+        ("GET", "/jobs"),
+        ("POST", "/api/graphql"),
+    ]
+    assert result.staged_jobs[0]["title"] == "GraphQL Engineer"
+    assert result.staged_jobs[0]["source_job_id"] == "88"
+
+
+@pytest.mark.parametrize("date,expected", [
+    ("<pubDate>Wed, 01 Jan 2025 00:00:00 GMT</pubDate>", 1735689600),
+    ("<published>2025-01-01T00:00:00Z</published>", 1735689600),
+    ("<updated>2025-01-01T00:00:00Z</updated>", 1704067200),
+    ("<pubDate>invalid</pubDate>", 1704067200),
+    ("", 1704067200),
+])
+def test_feed_publication_date_or_matching_board_card(run, date, expected):
+    board = """<li><a href="/42/">Engineer</a><a href="/location">Toronto</a>
+        <span class="listing-posted">Posted: <time datetime="2024-01-01T00:00:00Z"></time></span></li>
+        <li><a href="/43">Engineer</a><time datetime="2026-01-01"></time></li>"""
+    feed = f"<rss><item><title>Engineer</title><link>https://example.org/42</link>{date}</item></rss>"
+    result, _, wire = run({"type": "feed", "endpoint": "/rss"},
+                          httpx.Response(200, text=board), httpx.Response(200, text=feed))
+    assert result.staged_jobs[0]["posted_at"] == expected
+    assert wire.call_count == 2
+    assert result.verification_outcome == "PARTIAL"
+
+
+def test_feed_does_not_guess_dates(run):
+    board = """<li><a href="/42">Engineer</a><time datetime="2024-01-01">Deadline</time></li>
+        <li><a href="/43">Engineer</a><time itemprop="datePosted" datetime="2025-01-01"></time></li>"""
+    feed = "<rss><item><title>Engineer</title><link>https://example.org/42</link></item></rss>"
+    result, _, _ = run({"type": "feed", "endpoint": "/rss"},
+                       httpx.Response(200, text=board), httpx.Response(200, text=feed))
+    assert result.staged_jobs[0]["posted_at"] is None

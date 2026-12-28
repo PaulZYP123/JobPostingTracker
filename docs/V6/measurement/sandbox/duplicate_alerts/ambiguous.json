@@ -1,0 +1,19 @@
+{
+  "attempts": 11,
+  "provider_calls": 1,
+  "files": 0,
+  "retries": [
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous",
+    "skipped_ambiguous"
+  ],
+  "accepted": 0,
+  "duplicate_rate": null
+}
